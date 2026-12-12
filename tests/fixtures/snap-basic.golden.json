@@ -1,0 +1,41 @@
+{
+  "v": 1,
+  "session": "0f3c2a1e-0000-4000-8000-000000000001",
+  "project_key": "-home-user-proj",
+  "cwd": "/home/user/proj",
+  "branch": null,
+  "head": null,
+  "dirty": null,
+  "files_edited": [
+    "/home/user/proj/notes/plan.md",
+    "/home/user/proj/analysis.ipynb",
+    "/home/user/proj/src/parser.py"
+  ],
+  "runs": [
+    {
+      "workflow": "docs-pass",
+      "runId": "2026-01-01-docs",
+      "scriptPath": "/home/user/.claude/workflows/docs-pass.js",
+      "wfRunId": "wf_abc123-def"
+    },
+    {
+      "workflow": "relay",
+      "runId": "r-2",
+      "scriptPath": "/home/user/.claude/workflows/relay.js",
+      "wfRunId": null
+    }
+  ],
+  "todos": [
+    {
+      "text": "Fix the parser",
+      "status": "completed"
+    },
+    {
+      "text": "Rotate key API_KEY=[redacted] before release",
+      "status": "pending"
+    }
+  ],
+  "context_tokens": 32000,
+  "compactions": 1,
+  "generated_at": "2026-01-01T12:00:00+00:00"
+}

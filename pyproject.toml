@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "baton-workflows"
-version = "0.0.1a0"
+version = "0.0.2a0"
 description = "Keep Claude Code workflows running when your Claude account switches mid-run: checkpoints, resume, and the rules Claude needs."
 readme = "README.md"
 license = "MIT"

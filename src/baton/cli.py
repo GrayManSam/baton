@@ -1,15 +1,20 @@
 """baton: keep Claude Code workflows running across account switches.
 
 Commands:
-  baton apply FILE.js...   inject or refresh the kit in workflow scripts
-  baton runs [NAME [ID]]   list runs, one workflow's runs, or one run's checkpoints
-  baton rules [--write]    print (or add to ~/.claude/CLAUDE.md) the resume rules
-  baton kit                print the kit to stdout
+  baton apply FILE.js...        inject or refresh the kit in workflow scripts
+  baton runs [NAME [ID]]        list runs, one workflow's runs, or one run's checkpoints
+  baton runs NAME ID --resume-hint   print the exact call that resumes a run
+  baton brief snap|write|show|hook   handoff briefs for a fresh session
+  baton skill [--write]         print (or install) the /baton-handoff skill
+  baton hooks [--write]         print (or merge into settings.json) the hook settings
+  baton rules [--write]         print (or add to ~/.claude/CLAUDE.md) the resume rules
+  baton kit                     print the kit to stdout
 """
 from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import json
 import os
 import re
 import shutil
@@ -17,7 +22,7 @@ import sys
 from importlib import resources
 from pathlib import Path
 
-from . import __version__
+from . import __version__, brief, hooks
 
 START = "// ── baton kit v"
 END = "// ── end baton kit"
@@ -88,14 +93,25 @@ def cmd_apply(ns: argparse.Namespace) -> int:
     return status
 
 
+def _checkpoints(d: Path) -> list[Path]:
+    """Checkpoint files in a run folder; `_run.json` and other `_` files are run metadata."""
+    return [f for f in d.glob("*.json") if not f.name.startswith("_")]
+
+
 def cmd_runs(ns: argparse.Namespace) -> int:
     root = run_root()
+    if ns.resume_hint and not ns.id:
+        print("--resume-hint needs NAME and ID", file=sys.stderr)
+        return 2
     if ns.id:
         d = root / ns.name / ns.id
+        if ns.resume_hint:
+            print(resume_hint(ns.name, ns.id, d), end="")
+            return 0
         if not d.is_dir():
             print(f"no run at {d}", file=sys.stderr)
             return 1
-        for f in sorted(d.glob("*.json"), key=lambda f: f.stat().st_mtime):
+        for f in sorted(_checkpoints(d), key=lambda f: f.stat().st_mtime):
             print(f"{_stamp(f)}  {f.stem}")
         return 0
     runs = [r for w in sorted(root.glob(ns.name or "*")) if w.is_dir() for r in w.iterdir() if r.is_dir()]
@@ -103,8 +119,45 @@ def cmd_runs(ns: argparse.Namespace) -> int:
         print(f"no runs yet ({root})")
         return 0
     for r in sorted(runs, key=lambda r: r.stat().st_mtime, reverse=True):
-        print(f"{r.parent.name:<28} {r.name:<32} {len(list(r.glob('*.json'))):>3} checkpoint(s)  last {_stamp(r)}")
+        print(f"{r.parent.name:<28} {r.name:<32} {len(_checkpoints(r)):>3} checkpoint(s)  last {_stamp(r)}")
     return 0
+
+
+def _find_script(name: str, run_id: str) -> tuple[str | None, str | None, Path | None]:
+    """(scriptPath, workflow runtime runId, brief path) for a run, from snapshots, then the workflows folder."""
+    snaps = sorted(brief.briefs_dir().glob("*/*.snap.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for p in snaps:
+        try:
+            snap = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for r in reversed(snap.get("runs") or []):
+            if r.get("workflow") == name and r.get("runId") == run_id:
+                latest = p.parent / "latest.md"
+                return r.get("scriptPath"), r.get("wfRunId"), latest if latest.is_file() else None
+    marker = f"const BATON_NAME = '{name}'"
+    for js in sorted((claude_dir() / "workflows").glob("*.js")):
+        try:
+            if marker in js.read_text(encoding="utf-8"):
+                return str(js), None, None
+        except OSError:
+            continue
+    return None, None, None
+
+
+def resume_hint(name: str, run_id: str, run_dir: Path) -> str:
+    script, wf_run, brief_path = _find_script(name, run_id)
+    brief_path = brief_path or brief.find_brief(os.getcwd())
+    n = len(_checkpoints(run_dir)) if run_dir.is_dir() else 0
+    sp = json.dumps(script or "<path to the workflow script>")
+    out = [f"# {name} {run_id}: {n} checkpoint(s) in {run_dir}",
+           "# New session or another account (finished steps are reused):",
+           f"Workflow({{scriptPath: {sp}, args: {{runId: {json.dumps(run_id)}}}}})"]
+    if wf_run:
+        out += ["# Same session, if Claude Code still has the run:",
+                f"Workflow({{scriptPath: {sp}, resumeFromRunId: {json.dumps(wf_run)}}})"]
+    out.append(f"# Brief: {brief_path}  (baton brief show)" if brief_path else "# Brief: none yet (write one with /baton-handoff)")
+    return "\n".join(out) + "\n"
 
 
 def _stamp(p: Path) -> str:
@@ -129,6 +182,21 @@ def cmd_rules(ns: argparse.Namespace) -> int:
     return 0
 
 
+def skill_text() -> str:
+    return resources.files("baton").joinpath("data/skill.md").read_text(encoding="utf-8")
+
+
+def cmd_skill(ns: argparse.Namespace) -> int:
+    text = skill_text()
+    if not ns.write:
+        print(text, end="")
+        return 0
+    target = claude_dir() / "skills" / "baton-handoff" / "SKILL.md"
+    brief.atomic_write(target, text)
+    print(f"skill written to {target} (use it as /baton-handoff)")
+    return 0
+
+
 def cmd_kit(_: argparse.Namespace) -> int:
     print(kit_text().replace("__BATON_RUN_ROOT__", str(run_root())), end="")
     return 0
@@ -145,7 +213,13 @@ def main(argv: list[str] | None = None) -> int:
     r = sub.add_parser("runs", help="list runs and checkpoints")
     r.add_argument("name", nargs="?")
     r.add_argument("id", nargs="?")
+    r.add_argument("--resume-hint", action="store_true", help="print the exact Workflow call that resumes NAME ID")
     r.set_defaults(fn=cmd_runs)
+    brief.add_parser(sub)
+    s = sub.add_parser("skill", help="print the /baton-handoff skill, or install it with --write")
+    s.add_argument("--write", action="store_true")
+    s.set_defaults(fn=cmd_skill)
+    hooks.add_parser(sub)
     u = sub.add_parser("rules", help="print the resume rules, or add them to CLAUDE.md with --write")
     u.add_argument("--write", action="store_true")
     u.set_defaults(fn=cmd_rules)
