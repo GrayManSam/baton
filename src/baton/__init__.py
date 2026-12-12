@@ -1,2 +1,2 @@
 """baton: keep Claude Code workflows running across account switches."""
-__version__ = "0.0.2a0"
+__version__ = "0.0.3a0"

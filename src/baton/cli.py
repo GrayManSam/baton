@@ -2,6 +2,10 @@
 
 Commands:
   baton apply FILE.js...        inject or refresh the kit in workflow scripts
+  baton lint FILE.js...         check workflow scripts for durable-execution anti-patterns
+  baton doctor                  diagnose setup, worktree collisions, and failed workflow runs
+  baton resume                  list interrupted runs and print exact calls to resume them
+  baton ready [--json]          exit 0 when now is a cheap moment to switch accounts, 2 when not
   baton runs [NAME [ID]]        list runs, one workflow's runs, or one run's checkpoints
   baton runs NAME ID --resume-hint   print the exact call that resumes a run
   baton brief snap|write|show|hook   handoff briefs for a fresh session
@@ -22,7 +26,7 @@ import sys
 from importlib import resources
 from pathlib import Path
 
-from . import __version__, brief, hooks
+from . import __version__, brief, doctor, hooks, lint, ready
 
 START = "// ── baton kit v"
 END = "// ── end baton kit"
@@ -30,6 +34,8 @@ RULES_START = "<!-- baton:rules start -->"
 RULES_END = "<!-- baton:rules end -->"
 META_RE = re.compile(r"^export const meta = \{.*?^\}[ \t]*\n", re.S | re.M)
 CALL_RE = re.compile(r"(?<![\w.$])agent\(")
+PARALLEL_RE = re.compile(r"(?<![\w.$])parallel\(")
+PIPELINE_RE = re.compile(r"(?<![\w.$])pipeline\(")
 NAME_RE = re.compile(r"^\s*name:\s*(['\"`])(.+?)\1", re.M)
 STEP_RE = re.compile(r"(?<![\w.$])step\(")
 
@@ -55,7 +61,7 @@ def rules_text() -> str:
 
 
 def inject(src: str, kit: str) -> tuple[str, int]:
-    """Return src with the kit block (re)inserted after `meta` and agent( calls routed to step(."""
+    """Return src with the kit block (re)inserted after `meta` and agent/parallel/pipeline calls routed."""
     if START in src:
         i = src.index(START)
         j = src.index("\n", src.index(END)) + 1
@@ -68,6 +74,8 @@ def inject(src: str, kit: str) -> tuple[str, int]:
         raise ValueError("meta has no name field")
     kit = kit.replace("__BATON_NAME__", re.sub(r"[^A-Za-z0-9._-]", "-", name.group(2)))
     body = CALL_RE.sub("step(", src[m.end():])
+    body = PARALLEL_RE.sub("stepParallel(", body)
+    body = PIPELINE_RE.sub("stepPipeline(", body)
     return src[: m.end()] + "\n" + kit.rstrip() + "\n\n" + body.lstrip("\n"), len(STEP_RE.findall(body))
 
 
@@ -210,6 +218,9 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("files", nargs="+")
     a.add_argument("--no-backup", action="store_true", help="do not keep a copy of the original")
     a.set_defaults(fn=cmd_apply)
+    lint.add_parser(sub)
+    doctor.add_parsers(sub)
+    ready.add_parser(sub)
     r = sub.add_parser("runs", help="list runs and checkpoints")
     r.add_argument("name", nargs="?")
     r.add_argument("id", nargs="?")

@@ -1,6 +1,16 @@
 # Changelog
 
-## 0.0.2a (unreleased)
+## 0.0.3a (2026-12-12)
+
+- **Fail-fast barriers (`stepParallel`, `stepPipeline`).** Claude Code's native `parallel()` and `pipeline()` swallow thrown errors into `null`, allowing downstream stages (such as integration or QA) to keep running when parallel builders fail. `baton apply` now routes `parallel(` and `pipeline(` through `stepParallel(` and `stepPipeline(`, which let in-flight siblings settle and then propagate the failure cleanly.
+- **Hardened ledger and setup-error handling (Kit v0.0.3a).** `batonReadLedger()` now retries once on `null` or account-refusal notices, clears `BATON_LEDGER` on failure so a transient error never poisons a run with an empty checkpoint map, shell-quotes paths safely, and skips `_*.json` metadata files explicitly. Deterministic setup errors thrown by `agent()` (such as `not a git repository`, `Failed to resolve base branch`, or worktree collisions) fail fast without a wasted retry and report the exact cause.
+- **`baton doctor`.** Inspects `CLAUDE.md` rules, `settings.json` hooks, the `/baton-handoff` skill, saved workflow kit versions, live git `cwd` / leftover `.claude/worktrees/wf_*` worktrees, and Claude Code's `wf_*.json` + `journal.jsonl` files to pinpoint why a run failed (such as `cwd` drifting outside the git repo mid-run, worktree collisions, or swallowed `parallel` failures).
+- **`baton resume`.** Lists interrupted or checkpointed runs across sessions and prints exact same-session (`resumeFromRunId`) and new-session (`args.runId`) `Workflow(...)` calls.
+- **`baton lint`.** Checks workflow scripts for missing kit/`args.runId`, raw `agent(`/ `parallel(`/ `pipeline(` calls, `JSON.stringify` prompt payloads, missing step labels or schemas, wide literal fan-outs without `stepAll`, and ephemeral `/tmp/.../scratchpad` paths.
+- **`baton ready`.** Exits 0 when now is a cheap moment to switch accounts (turn boundary, warm context within budget, or newest event is a `compact_boundary`), and 2 when busy or cache-warm.
+- **Rules update.** Documented `stepParallel`/`stepPipeline`, `baton resume`/`baton doctor`, and keeping the main session `cd`'d inside the target git repo throughout `isolation: 'worktree'` runs.
+
+## 0.0.2a (2026-12-12)
 
 - Handoff briefs: `baton brief snap` (files edited, workflow runs, tasks, git state and context size, parsed from the transcript, with obvious secrets removed), `baton brief write` (merges model-written sections with the snapshot, 8 KB cap, archives the previous brief, atomic), `baton brief show [--format md|prompt|json]` (nearest parent folder), and `baton brief hook session-start|stop|pre-compact|post-compact`. Hooks exit 0 silently on any error.
 - `baton skill [--write]` prints or installs the `/baton-handoff` skill.

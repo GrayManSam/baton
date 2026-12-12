@@ -29,7 +29,7 @@ baton makes those runs pick up where they stopped:
 It's one small Python CLI, with no dependencies and no service. It works
 with or without an account switcher.
 
-> Alpha software (`0.0.2a`). Commands and file formats can change before 1.0.
+> Alpha software (`0.0.3a`). Commands and file formats can change before 1.0.
 > The [roadmap](ROADMAP.md) shows what's next, including Codex, Antigravity,
 > Grok Build and GitHub Copilot.
 
@@ -40,6 +40,7 @@ with or without an account switcher.
 - [How it works](#how-it-works)
 - [Resuming a run after a switch](#resuming-a-run-after-a-switch)
 - [Limiting what a switch can kill](#limiting-what-a-switch-can-kill)
+- [Linting and diagnosing runs](#linting-and-diagnosing-runs)
 - [Hand off to a fresh session](#hand-off-to-a-fresh-session)
 - [Install the hooks](#install-the-hooks)
 - [Rules Claude follows](#rules-claude-follows)
@@ -95,9 +96,17 @@ agent (the ledger reader) and about 31k tokens, and returned the same result.
 ## How it works
 
 `baton apply` inserts a small block of JavaScript, the kit, after the
-workflow's `meta` and routes its `agent(...)` calls through `step(...)`.
-Running it again refreshes the kit in place. `this.agent(...)` and names
-such as `subagent(...)` are left alone.
+workflow's `meta` and routes its `agent(...)`, `parallel(...)` and
+`pipeline(...)` calls through `step(...)`, `stepParallel(...)` and
+`stepPipeline(...)`. Running it again refreshes the kit in place.
+`this.agent(...)` and names such as `subagent(...)` are left alone.
+
+Why wrap `parallel` and `pipeline` too? In Claude Code's workflow runtime,
+native `parallel()` and `pipeline()` swallow any thrown error into `null` so
+the workflow keeps going — which lets downstream integration or QA stages run
+even when parallel builders died on a worktree collision or an account switch.
+`stepParallel()` and `stepPipeline()` wait for in-flight siblings to settle
+and then rethrow the step failure so the run stops cleanly and can be resumed.
 
 For each step, the kit:
 
@@ -176,6 +185,24 @@ each one starts. Results come back in the same order as the list. The
 default width is 4. If a step fails, no new ones start, and `stepAll`
 throws that step's error once the running ones finish. Checkpoints work as
 usual: on a rerun, finished steps return at once.
+
+## Linting and diagnosing runs
+
+Before starting a long run, or after an unexpected failure, three commands
+check the setup and inspect Claude Code's workflow journals:
+
+```sh
+baton lint ~/.claude/workflows/*.js   # check for raw agent/parallel/pipeline, missing labels, scratchpad paths
+baton doctor                          # check hooks, rules, git cwd, leftover wf_* worktrees, and recent run errors
+baton resume                          # list interrupted runs and print exact same-session / new-session resume calls
+baton ready                           # exit 0 when now is a cheap moment to switch accounts, 2 when busy or cache-warm
+```
+
+If a workflow uses `isolation: 'worktree'`, Claude Code resolves worktrees
+against the main session's live `cwd` at the moment each agent spawns (not
+when the workflow started). Keep the main session inside the git repository
+while the workflow runs, and clean up unlocked leftover worktrees if a branch
+collides (`baton doctor` flags both).
 
 ## Hand off to a fresh session
 
@@ -296,7 +323,11 @@ baton depends on neither, and works alongside both.
 
 | Command | What it does |
 |---|---|
-| `baton apply FILE.js...` | Add or refresh the kit and route `agent(` calls to `step(`. Keeps the first original under `~/.claude/baton/backups/`. Use `--no-backup` to skip that. |
+| `baton apply FILE.js...` | Add or refresh the kit and route `agent(`, `parallel(` and `pipeline(` calls through `step(`, `stepParallel(` and `stepPipeline(`. Keeps the first original under `~/.claude/baton/backups/`. Use `--no-backup` to skip that. |
+| `baton lint FILE.js... [--json] [--strict]` | Check workflow scripts for raw `agent`/`parallel`/`pipeline` calls, `JSON.stringify` prompt payloads, missing labels/schemas, wide fan-outs and ephemeral scratchpad paths. |
+| `baton doctor [--cwd DIR] [--json]` | Diagnose missing hooks/rules/skills, non-git `cwd`, leftover `.claude/worktrees/wf_*` copies, and root causes in recent Claude workflow journals. |
+| `baton resume [--cwd DIR] [--json]` | Find interrupted or checkpointed runs across sessions and print the exact `Workflow(...)` call to resume each one. |
+| `baton ready [--json]` | Exit 0 when now is a cheap moment to switch accounts (idle, cold/small context or just compacted), 2 when busy or cache-warm. |
 | `baton runs` | List runs, newest first. |
 | `baton runs NAME` | List one workflow's runs. |
 | `baton runs NAME ID` | List one run's checkpoints. |

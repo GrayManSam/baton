@@ -1,6 +1,6 @@
 # Roadmap
 
-baton is early (`0.0.2a`). This page lists what's done, what's next, and what
+baton is early (`0.0.3a`). This page lists what's done, what's next, and what
 we'd like to reach. Nothing below the first section is a promise.
 
 ## Where baton is now
@@ -25,29 +25,38 @@ we'd like to reach. Nothing below the first section is a promise.
 - **F7 Hook snippet.** `baton hooks [--write]`, merging into `settings.json`
   with a backup.
 
+### Done in 0.0.3a
+
+- **Barrier failure propagation & setup-error hardening (Kit 0.0.3a).**
+  `stepParallel()` and `stepPipeline()` (routed by `baton apply` so native
+  `parallel`/`pipeline` cannot swallow step errors into `null`), hardened
+  `batonReadLedger()` with retry and cache-poisoning protection, and fast-fail
+  detection of git `cwd` / worktree setup errors.
+- **F2 Switch readiness.** `baton ready [--json]`: exit 0 when now is a cheap
+  moment to switch (no turn in progress, little warm context, or newest event
+  is a `compact_boundary`), 2 when not.
+- **F5 Workflow lint.** `baton lint FILE.js`: raw `agent(`/ `parallel(`/
+  `pipeline(` calls, `JSON.stringify` prompt payloads, steps without a label
+  or schema, wide fan-outs without `stepAll`, missing `args.runId`, and
+  ephemeral scratchpad paths.
+- **Diagnostics & interrupted-run finder.** `baton doctor` (diagnoses setup,
+  leftover `.claude/worktrees/wf_*` collisions, non-git `cwd`, and Claude
+  workflow journals) and `baton resume` (lists failed/stopped/checkpointed
+  runs and prints exact resume calls).
+
 ## Next: cheaper account switches (Claude Code)
 
 A new account starts with a cold prompt cache, so a switch in the middle of a
 long conversation re-sends the whole context at full price.
 
-- **F2 Switch readiness.** `baton ready [--json]`: exit 0 when now is a cheap
-  moment to switch (no turn in progress, little warm context, or just
-  compacted), 2 when not. Advisory, for cswap, First Chair or a cron wrapper
-  to call. A newest event that is a compact boundary counts as ready.
 - **F3 Advice hook.** `baton advise hook user-prompt-submit`: one line of
   context when the conversation passes a size (default 120k tokens), or when
   a user-supplied usage command says an account move is near, telling Claude
   to write the brief and compact. Once per session per condition. This adds
   the `UserPromptSubmit` entry to `baton hooks`.
-- **F5 Workflow lint.** `baton lint FILE.js`: raw `agent(` calls left after
-  `apply`, prompts that interpolate whole step results, steps without a label
-  or a schema, wide `parallel([...])` without `stepAll`, and scripts that
-  never read `args.runId`.
 - **F8 Other CLIs.** Transcript readers for Codex, Grok, agy and Copilot, so
   `snap` and `ready` work outside Claude Code, plus brief injection recipes
   for each.
-- **Interrupted-run finder.** `baton resume` lists failed or stopped runs
-  across sessions and prints the exact call to resume each one.
 - **Idempotent steps.** Helpers that let a step skip work it already did on
   disk, such as an existing branch or worktree.
 - **Cost report.** Cache-write and cache-read tokens before and after each

@@ -15,6 +15,7 @@ WORKFLOW = """export const meta = {
 
 const a = await agent('one', {label: 'a'})
 const b = await parallel([() => agent('two'), () => this.agent('no'), () => subagent('no')])
+const c = await pipeline(['x', 'y'], item => agent('p:' + item), () => this.parallel('no'))
 """
 
 
@@ -44,15 +45,17 @@ class ApplyTest(unittest.TestCase):
     def tearDown(self):
         self.env.close()
 
-    def test_apply_routes_calls_and_is_idempotent(self):
+    def test_apply_routes_calls_and_barriers_and_is_idempotent(self):
         self.assertEqual(cli.main(["apply", str(self.wf)]), 0)
         once = self.wf.read_text()
         self.assertEqual(cli.main(["apply", str(self.wf)]), 0)
         self.assertEqual(self.wf.read_text(), once)
         body = once.split("// ── end baton kit")[1]
         self.assertIn("await step('one'", body)
-        self.assertIn("() => step('two')", body)
+        self.assertIn("await stepParallel([() => step('two')", body)
+        self.assertIn("await stepPipeline(['x', 'y'], item => step('p:' + item)", body)
         self.assertIn("this.agent('no')", body)
+        self.assertIn("this.parallel('no')", body)
         self.assertIn("subagent('no')", body)
         self.assertIn(str(self.env.root / "runs"), once)
         self.assertNotIn("__BATON_RUN_ROOT__", once)
@@ -98,6 +101,8 @@ class RulesAndRunsTest(unittest.TestCase):
         text = md.read_text()
         self.assertTrue(text.startswith("# Mine\n\nkeep me\n"))
         self.assertEqual(text.count(cli.RULES_START), 1)
+        self.assertIn("stepParallel()", text)
+        self.assertIn("baton doctor", text)
 
     def test_runs_lists_checkpoints(self):
         d = self.env.root / "runs" / "demo" / "r1"

@@ -4,9 +4,24 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 
 const KIT = fs.readFileSync(new URL('../src/baton/data/kit.js', import.meta.url), 'utf8').replace('__BATON_RUN_ROOT__', '/runs').replace('__BATON_NAME__', 'demo')
-const run = (body, args, agent, log = () => {}) =>
+const run = (body, args, agent, log = () => {}, host = {}) =>
   // no `meta` in scope, as in the real workflow runtime
-  new Function('args', 'agent', 'log', `return (async () => { ${KIT}\n${body} })()`)(args, agent, log)
+  new Function('args', 'agent', 'log', 'parallel', 'pipeline', `return (async () => { ${KIT}\n${body} })()`)(
+    args, agent, log, host.parallel, host.pipeline,
+  )
+
+// Mimic Claude Code's native parallel() and pipeline(), which swallow thrown errors into null!
+const hostSwallowingParallel = async (thunks) =>
+  Promise.all(thunks.map(async (fn) => { try { return await fn() } catch (_) { return null } }))
+
+const hostSwallowingPipeline = async (items, ...stages) =>
+  Promise.all(items.map(async (item, idx) => {
+    let acc = item
+    for (const st of stages) {
+      try { acc = await st(acc, item, idx) } catch (_) { return null }
+    }
+    return acc
+  }))
 
 const BODY = `const a = await step('do A', {label: 'build:a'})
   const b = await step('do B ' + a, {label: 'build:b'})
@@ -49,10 +64,11 @@ test('null results retry once, then stop with resume instructions', async () => 
   assert.deepEqual(calls, ['baton:ledger', 'build:a+ck', 'build:a+ck'])
 })
 
-test('the refusal regex matches the two known notices and not ordinary text', async () => {
+test('the refusal regex matches known notices (including stored_login_refused) and not ordinary text', async () => {
   const rx = await run('return BATON_REFUSAL', {}, null)
   assert.ok(rx.test("You've hit your 5-hour limit · resets 3:30pm"))
   assert.ok(rx.test('This session belongs to another account, so nothing was sent.'))
+  assert.ok(rx.test('apiError: stored_login_refused'))
   assert.ok(!rx.test('The limit of the series is 5.'))
 })
 
@@ -65,13 +81,130 @@ test('limit and account notices count as failures', async () => {
   }
 })
 
+test('ledger read retries once on account switch / null, and throws instead of poisoning checkpoints if both fail', async () => {
+  let ledgerTries = 0
+  const key = await run(`return 'build-a-' + batonHash('do A' + JSON.stringify(null))`, {}, null)
+  const out = await run(BODY, { runId: 'r-retry' }, async (p, o) => {
+    if (o.label === 'baton:ledger') {
+      ledgerTries++
+      return ledgerTries === 1 ? null : { entries: [{ key, json: '"SAVED"' }] }
+    }
+    return `R(${o.label})`
+  })
+  assert.equal(ledgerTries, 2)
+  assert.equal(out.a, 'SAVED', 'checkpoint was recovered after transient ledger failure')
+
+  // If ledger fails twice, step throws and clears BATON_LEDGER so a subsequent attempt can still succeed
+  let failMode = true
+  const body = `
+    let firstErr = null
+    try { await step('do A', {label: 'build:a'}) } catch (e) { firstErr = e.message }
+    const second = await step('do A', {label: 'build:a'})
+    return { firstErr, second }
+  `
+  const recovered = await run(body, { runId: 'r-unpoison' }, async (p, o) => {
+    if (o.label === 'baton:ledger') {
+      if (failMode) return null
+      return { entries: [{ key, json: '"RECOVERED"' }] }
+    }
+    return 'LIVE'
+  }, (m) => { if (m.includes('attempt 2/2')) failMode = false })
+  assert.match(recovered.firstErr, /baton:ledger.*could not read checkpoints/)
+  assert.equal(recovered.second, 'RECOVERED')
+})
+
+test('deterministic setup errors (cwd not a git repo, worktree collision) fail fast on attempt 1 without wasting a retry', async () => {
+  const calls = []
+  await assert.rejects(
+    run(`return await step('build page', {label: 'build:institute', isolation: 'worktree'})`, { runId: 'v1' },
+      async (p, o) => {
+        calls.push(o.label)
+        if (o.label === 'baton:ledger') return { entries: [] }
+        throw new Error('Failed to resolve base branch "HEAD": git rev-parse failed (git said “fatal: not a git repository: \'/home/user/.git\'”).')
+      }),
+    /step "build:institute" failed on setup.*not a git repository/s,
+  )
+  assert.deepEqual(calls, ['baton:ledger', 'build:institute'], 'must not retry deterministic git cwd setup errors')
+})
+
+test('transient thrown errors from agent() retry once and succeed if second attempt works', async () => {
+  let tries = 0
+  const out = await run(`return await step('work', {label: 'flaky'})`, {}, async () => {
+    tries++
+    if (tries === 1) throw new Error('socket hang up')
+    return 'done'
+  })
+  assert.equal(out, 'done')
+  assert.equal(tries, 2)
+})
+
+test('stepParallel prevents host parallel() from swallowing step errors into null and running QA on missing builds', async () => {
+  const stages = []
+  const workflowBody = `
+    stages.push('foundation')
+    const foundation = await step('build foundation', {label: 'build:foundation'})
+    stages.push('divisions')
+    const divisions = await stepParallel(['institute', 'manufacturing'].map((arm) => () =>
+      step('build ' + arm, {label: 'build:' + arm, isolation: 'worktree'})))
+    stages.push('qa-should-never-run')
+    const qa = await step('run qa on ' + divisions.filter(Boolean).length, {label: 'qa'})
+    return { foundation, divisions, qa }
+  `
+  const fn = new Function('args', 'agent', 'log', 'parallel', 'stages', `return (async () => { ${KIT}\n${workflowBody} })()`)
+  await assert.rejects(
+    fn({ runId: 'design-1' }, async (p, o) => {
+      if (o.label === 'baton:ledger') return { entries: [] }
+      if (o.label === 'build:foundation') return 'eba72e1'
+      if (o.label.startsWith('build:')) {
+        throw new Error("Failed to resolve base branch \"HEAD\": fatal: not a git repository: '/home/user/.git'")
+      }
+      return 'qa-ran-on-broken-build'
+    }, () => {}, hostSwallowingParallel, stages),
+    /step "build:institute" failed on setup/,
+  )
+  assert.deepEqual(stages, ['foundation', 'divisions'], 'QA stage must never start when parallel division builders fail')
+})
+
+test('stepPipeline prevents host pipeline() from swallowing stage errors into null', async () => {
+  let integrateRan = false
+  const workflowBody = `
+    const pages = await stepPipeline(['institute', 'manufacturing'],
+      (p) => step('build ' + p, {label: 'build:' + p}),
+      (built, p) => step('review ' + p + ':' + built, {label: 'review:' + p}),
+    )
+    integrateRan = true
+    return pages
+  `
+  const fn = new Function('args', 'agent', 'log', 'pipeline', 'setRan', `return (async () => { ${KIT}\n${workflowBody} })()`)
+  await assert.rejects(
+    fn({}, async (p, o) => {
+      if (o.label === 'build:manufacturing') return null // fails twice (account switch)
+      return `ok(${o.label})`
+    }, () => {}, hostSwallowingPipeline, () => { integrateRan = true }),
+    /step "build:manufacturing" failed twice/,
+  )
+  assert.equal(integrateRan, false, 'downstream integration must not run when a pipeline item fails')
+
+  // When all stages succeed, stepPipeline returns all transformed items in order
+  const okOut = await run(
+    `return await stepPipeline(['a', 'b'], (x) => step('s1:' + x, {label: '1:' + x}), (r, x) => step('s2:' + r + ':' + x, {label: '2:' + x}))`,
+    {},
+    async (_, o) => `R(${o.label})`,
+    () => {},
+    { pipeline: hostSwallowingPipeline },
+  )
+  assert.deepEqual(okOut, ['R(2:a)', 'R(2:b)'])
+})
+
 test('unreadable checkpoints are ignored and the step reruns', async () => {
   const calls = []
   const out = await run(BODY, { runId: 'r' }, fakeAgent([{ key: 'build-a-whatever', json: '{not json' }], calls))
   assert.equal(out.a, 'R(build:a)')
 })
 
-test('ledger reader command parses a real directory', async () => {
+const ledgerCmd = () => KIT.match(/python3 -c '([\s\S]*?)' \$\{batonShellQuote/)[1]
+
+test('ledger reader command parses a real directory and ignores _*.json metadata files', async () => {
   const { execFileSync } = await import('node:child_process')
   const os = await import('node:os')
   const path = await import('node:path')
@@ -79,18 +212,17 @@ test('ledger reader command parses a real directory', async () => {
   fs.writeFileSync(path.join(dir, 'a.json'), '{"value":{"ok":1}}')
   fs.writeFileSync(path.join(dir, 'b.json'), 'junk')
   fs.writeFileSync(path.join(dir, 'c.json'), '{"no":"value"}')
-  const cmd = KIT.match(/python3 -c '([\s\S]*?)' '/)[1]
-  const out = JSON.parse(execFileSync('python3', ['-c', cmd, dir, 'demo', 'r1', 'abc'], { encoding: 'utf8' }))
+  fs.writeFileSync(path.join(dir, '_extra.json'), '{"value":"must-ignore-metadata"}')
+  const out = JSON.parse(execFileSync('python3', ['-c', ledgerCmd(), dir, 'demo', 'r1', 'abc'], { encoding: 'utf8' }))
   assert.deepEqual(out, [{ key: 'a', json: '{"ok": 1}' }])
 })
 
-const ledgerCmd = () => KIT.match(/python3 -c '([\s\S]*?)' '/)[1]
-
-test('the ledger command passes the run facts as quoted shell arguments', async () => {
+test('the ledger command passes the run facts as quoted shell arguments (even with apostrophes in runDir)', async () => {
   const prompts = []
-  await run(`return await step('x', {label: 'l'})`, { runId: 'r1' }, async (p, o) => { prompts.push(p); return o.label === 'baton:ledger' ? { entries: [] } : 'ok' })
-  const hash = await run(`return batonHash(JSON.stringify(args || null))`, { runId: 'r1' }, null)
-  assert.match(prompts[0], new RegExp(`' '/runs/demo/r1' 'demo' 'r1' '${hash}'\n`))
+  await run(`return await step('x', {label: 'l'})`, { runId: 'r1', runDir: "/tmp/sam's-runs/r1" },
+    async (p, o) => { prompts.push(p); return o.label === 'baton:ledger' ? { entries: [] } : 'ok' })
+  const hash = await run(`return batonHash(JSON.stringify(args || null))`, { runId: 'r1', runDir: "/tmp/sam's-runs/r1" }, null)
+  assert.match(prompts[0], new RegExp(`'/tmp/sam'\\\\''s-runs/r1' 'demo' 'r1' '${hash}'\n`))
 })
 
 test('the ledger command writes _run.json once and keeps it on a second run', async () => {
@@ -111,7 +243,7 @@ test('the ledger command writes _run.json once and keeps it on a second run', as
 })
 
 test('the kit itself uses no clock or randomness (the runtime forbids them)', () => {
-  assert.doesNotMatch(KIT.replace(/python3 -c '[\s\S]*?' '/, ''), /Date\.now|Math\.random|new Date/)
+  assert.doesNotMatch(KIT.replace(/python3 -c '[\s\S]*?' \$\{batonShellQuote/, ''), /Date\.now|Math\.random|new Date/)
 })
 
 test('a large result logs exactly one warning and is still returned', async () => {

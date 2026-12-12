@@ -1,10 +1,11 @@
 ## Workflows across account switches (baton)
 - If the Claude login changes during a session, Claude Code refuses that session's requests until the user sends a message to choose the account. Agents in flight at that moment fail. Do not try to get around that check.
-- Saved workflows use the baton kit: `step()` in place of `agent()`. Start every saved workflow with `args.runId` (for example `2026-01-31-docs-pass`). Each finished step is checkpointed, and `baton runs` lists runs.
-- After an account switch, and on the first turn of a session, look for interrupted runs (failed or stopped workflow tasks in this session, and `baton runs`), then resume them without asking:
-  - Same session: `Workflow({scriptPath, resumeFromRunId})`. Stop the old run first if it is still running. If it uses worktree isolation, `cd` into a git repo first.
+- Saved workflows use the baton kit (`baton apply FILE.js`): `step()` in place of `agent()`, and `stepParallel()` / `stepPipeline()` in place of `parallel()` / `pipeline()` (native `parallel`/`pipeline` swallow step errors into `null` and let QA/integration run on missing builds). Start every saved workflow with `args.runId` (for example `2026-01-31-docs-pass`).
+- If a workflow uses `isolation: 'worktree'`, keep the main session `cd`'d inside the target git repo for the entire run (Claude Code resolves worktrees against the live session `cwd` when each agent spawns, not when the workflow started). Clean up colliding worktrees/branches before resuming (`baton doctor` checks both).
+- After an account switch, and on the first turn of a session, look for interrupted runs (`baton resume` and `baton runs`), then resume them without asking:
+  - Same session: `Workflow({scriptPath, resumeFromRunId})`. Stop the old run first if it is still running. If it uses worktree isolation, `cd` into the git repo first.
   - New session or another account: run the same workflow again with the same `args.runId`. Finished steps are reused from their checkpoints.
-- Keep the worktrees and outputs of long runs outside the session scratchpad, so they survive a new session or a reboot.
+- Keep the worktrees and outputs of long runs outside `/tmp/.../scratchpad`, so they survive a new session or a reboot.
 
 ## Account moves and context (baton)
 - Compact before a planned account move, on the old account. Never compact right after a move: the new account's prompt cache is cold, so the compaction pays full price for the whole context.
