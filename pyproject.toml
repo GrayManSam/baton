@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "baton-workflows"
+version = "0.0.1a0"
+description = "Keep Claude Code workflows running when your Claude account switches mid-run: checkpoints, resume, and the rules Claude needs."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "GrayManSam" }]
+keywords = ["claude-code", "workflows", "agents", "checkpoint", "resume"]
+classifiers = [
+  "Development Status :: 2 - Pre-Alpha",
+  "Environment :: Console",
+  "Operating System :: POSIX",
+  "Programming Language :: Python :: 3",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/GrayManSam/baton"
+Issues = "https://github.com/GrayManSam/baton/issues"
+
+[project.scripts]
+baton = "baton.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/baton"]
