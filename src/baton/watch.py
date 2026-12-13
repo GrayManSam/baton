@@ -257,7 +257,7 @@ def render(now: float, runs: list[dict], journals: list[dict], accounts: list[di
         j = next((x for x in journals if r.get("workflowId") and f"/{r['workflowId']}/" in x["path"]), None)
         if j:
             shown.add(j["path"])
-            out.extend(_steps(j, now, width, p, frame, recent, live=r["alive"]))
+            out.extend(_steps(j, now, width, p, frame, recent, live=r["alive"] and r.get("state") == "running"))
         out.append("")
     unfinished = [j for j in journals if j["path"] not in shown and any(s["state"] == "running" for s in j["steps"])]
     others = [j for j in unfinished if show_all or now - j["updated"] < stale_minutes * 60]
