@@ -68,7 +68,7 @@ class Watch(unittest.TestCase):
                {"type": "user", "message": {"content": [{"type": "tool_result", "content": "Workflow launched in background. Run ID: wf_1\nmore"}]}}]
         (root / "r1" / "session.log").write_text("\n".join(json.dumps(x) for x in log))
         runs = watch.relay_runs(root)
-        self.assertEqual((runs[0]["sessionId"], runs[0]["workflowId"], runs[0]["alive"]), ("s1", "wf_1", False))
+        self.assertEqual((runs[0]["sessionId"], runs[0]["workflowId"], runs[0]["alive"]), ("s1", "wf_5d98eae1-647", False))
 
 
 if __name__ == "__main__":

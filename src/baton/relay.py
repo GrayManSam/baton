@@ -308,7 +308,7 @@ def add_parser(sub) -> None:
     p.add_argument("--args", help="other workflow args as a JSON object")
     p.add_argument("--cwd", default=".", help="session working directory (the git repo, for worktree isolation)")
     p.add_argument("--handoff", type=float, default=90.0, help="hand off when the pinned account's 5-hour window reaches this %% (default 90)")
-    p.add_argument("--start-below", type=float, default=50.0, help="only start on an account whose 5-hour window is below this %% (default 50)")
+    p.add_argument("--start-below", type=float, default=75.0, help="only start on an account whose 5-hour window is below this %% (default 75)")
     p.add_argument("--weekly-max", type=float, default=95.0, help="never use or keep an account whose weekly window is at or above this %% (default 95)")
     p.add_argument("--poll", type=float, default=20.0, help="seconds between usage checks (default 20)")
     p.add_argument("--max-hops", type=int, default=40, help="give up after this many hand-offs (default 40)")

@@ -16,6 +16,7 @@ import argparse
 import datetime as _dt
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -155,9 +156,9 @@ def _session_and_workflow(log: Path) -> tuple[str | None, str | None]:
             sid, wf = e.get("session_id"), None
         for b in (e.get("message") or {}).get("content") or [] if isinstance((e.get("message") or {}).get("content"), list) else []:
             if b.get("type") == "tool_result":
-                text = str(b.get("content"))
-                if "Run ID: wf_" in text:
-                    wf = "wf_" + text.split("Run ID: wf_", 1)[1].split()[0].strip(".,")
+                m = re.search(r"Run ID: (wf_[0-9a-f]+-[0-9a-f]+)", str(b.get("content")))
+                if m:
+                    wf = m.group(1)
     return sid, wf
 
 
@@ -247,10 +248,11 @@ def render(now: float, runs: list[dict], journals: list[dict], accounts: list[di
         a = acct.get(int(r.get("account") or 0), {})
         state = r.get("state", "?")
         colour = "green" if state == "done" else ("cyan" if r["alive"] else "red")
-        line = f" {p('▶' if r['alive'] else '■', colour)} {p(r['runId'], 'bold')}  {p(state, colour)}"
+        out.append(f" {p('▶' if r['alive'] else '■', colour)} {p(r['runId'], 'bold')}  {p(_cut(state, max(12, width - len(r['runId']) - 6)), colour)}")
+        line = "   "
         if r.get("account"):
-            line += f"  #{r['account']}  5h {_bar(pct(a, 'fiveHour'), 10, p)}  7d {pct(a, 'sevenDay'):.0f}%"
-        line += p(f"  hops {len(r.get('hops', []))}  up {_dur(now - (_ts(r.get('startedAt')) or now))}", "dim")
+            line += f"account #{r['account']}   5h {_bar(pct(a, 'fiveHour'), 10, p)}   week {pct(a, 'sevenDay'):.0f}%   "
+        line += p(f"hand-offs {len(r.get('hops', [])) - 1}   up {_dur(now - (_ts(r.get('startedAt')) or now))}", "dim")
         out.append(line)
         j = next((x for x in journals if r.get("workflowId") and f"/{r['workflowId']}/" in x["path"]), None)
         if j:
