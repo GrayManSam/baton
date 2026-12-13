@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.6a (2026-12-13)
+
+- **`baton relay`: long workflows that account switches cannot pause.** Every Claude Code session shares the global login, and when an account switcher changes it, Claude Code pauses the session's workflows until the user sends a message. `baton relay start --script FILE.js --run-id ID` runs the workflow in a headless session pinned to one account (`cswap run N --require-session`, which gives it its own `CLAUDE_CONFIG_DIR` and login), so global switches never reach it. When the pinned account nears its 5-hour or weekly limit (default 90 % / 95 %), or the session ends without finishing, the relay stops that session and starts the same workflow, with the same `args.runId`, on the enabled account with the most headroom. The kit's checkpoints make each hand-off a resume. Disabled accounts, the global account and accounts leased by other relays are never used. `baton relay status` lists relays. Several relays on different accounts run in parallel, so throughput grows with the number of accounts.
+
 ## 0.0.5a (2026-12-13)
 
 - **Account switches no longer use up a step's retry (Claude kit v0.0.5a).** A usage limit, a "belongs to another account" refusal or a lost agent counted as one of a step's two tries, so a second switch stopped the whole run. These interruptions now have their own limit of 5 per step; real errors still stop after one retry. Claude Code still holds new agents until the user sends a message after a login change, and the kit does not work around that.

@@ -30,7 +30,7 @@ baton makes those runs pick up where they stopped:
 It's one small Python CLI, with no dependencies and no service. It works
 with or without an account switcher.
 
-> Alpha software (`0.0.5a`). Commands and file formats can change before 1.0.
+> Alpha software (`0.0.6a`). Commands and file formats can change before 1.0.
 > The [roadmap](ROADMAP.md) shows what's next, including Codex, Grok Build
 > and GitHub Copilot.
 
@@ -185,6 +185,15 @@ The "same session" line appears only when a snapshot saw that run's own ID.
 
 The account check itself is a Claude Code safety feature. baton doesn't try
 to get around it: it makes the cost of hitting it small.
+
+## Long runs without pauses: `baton relay`
+
+```sh
+baton relay start --script ~/.claude/workflows/x.js --run-id 2026-12-13-x --args '{"change": "..."}' --cwd ~/repo
+baton relay status
+```
+
+The relay runs the workflow in a headless Claude Code session pinned to one account with `cswap run N --require-session`, so a global account switch never pauses it. Before the pinned account runs out (`--handoff`, default 90 % of the 5-hour window; `--weekly-max`, default 95 %), the relay stops that session and starts the same workflow with the same `runId` on the account with the most headroom; checkpoints make it a resume. Run it under `systemd-run --user` (or tmux) so it outlives your terminal. It needs cswap and the baton kit in the script.
 
 ## Limiting what a switch can kill
 

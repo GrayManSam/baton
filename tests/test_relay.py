@@ -1,0 +1,92 @@
+import json
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from baton import relay  # noqa: E402
+
+
+def acct(n, five=0.0, week=0.0, **kw):
+    return {"number": n, "email": f"a{n}@x", "usage": {"fiveHour": {"pct": five}, "sevenDay": {"pct": week}}, **kw}
+
+
+class PickAccount(unittest.TestCase):
+    def test_most_headroom_first_and_exclusions(self):
+        accounts = [acct(1, 0, disabled=True), acct(2, 0, active=True), acct(3, 40), acct(4, 10, 96), acct(5, 20), acct(6, 5)]
+        self.assertEqual(relay.pick_account(accounts, {6: "other"}, 50, 95)["number"], 5)
+        self.assertEqual(relay.pick_account(accounts, {}, 50, 95)["number"], 6)
+        self.assertIsNone(relay.pick_account(accounts, {}, 50, 95, allow={1, 2, 4}))
+        self.assertIsNone(relay.pick_account([acct(3, 60)], {}, 50, 95))
+
+
+class Leases(unittest.TestCase):
+    def test_dead_relay_leases_are_dropped(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            relay._take_lease(root, 3, "live")
+            (root / "leases" / "4.json").write_text(json.dumps({"pid": 999999999, "runId": "dead"}))
+            self.assertEqual(relay.leases(root), {3: "live"})
+            self.assertFalse((root / "leases" / "4.json").exists())
+
+
+FAKE_CSWAP = r'''#!/usr/bin/env python3
+import json, os, sys, time
+state = os.environ["FAKE_STATE"]
+if sys.argv[1] == "list":
+    print(open(os.path.join(state, "accounts.json")).read()); sys.exit(0)
+n = sys.argv[2]
+with open(os.path.join(state, "launches"), "a") as f: f.write(n + "\n")
+prompt = sys.argv[sys.argv.index("-p") + 1]
+result = prompt.split("write its full result as JSON to ")[1].split(",")[0]
+if n == os.environ.get("FAKE_HANG", ""):
+    time.sleep(600)
+open(result, "w").write('{"ok": true}')
+print(json.dumps({"type": "result", "result": "RELAY-DONE"}))
+'''
+
+
+class EndToEnd(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        self.cswap = self.d / "cswap"
+        self.cswap.write_text(FAKE_CSWAP)
+        self.cswap.chmod(self.cswap.stat().st_mode | stat.S_IEXEC)
+        os.environ["FAKE_STATE"] = str(self.d)
+
+    def tearDown(self):
+        os.environ.pop("FAKE_HANG", None)
+        self.tmp.cleanup()
+
+    def accounts(self, rows):
+        (self.d / "accounts.json").write_text(json.dumps(rows))
+
+    def test_finishes_on_the_best_account(self):
+        self.accounts([acct(2, 0, active=True), acct(5, 30), acct(6, 10)])
+        code = relay.relay("/w.js", {"runId": "t1"}, self.d, 90, 95, 50, 0.2, 3, str(self.cswap), None, root=self.d / "r")
+        self.assertEqual(code, 0)
+        self.assertEqual((self.d / "launches").read_text().split(), ["6"])
+        self.assertEqual(json.loads((self.d / "r" / "t1" / "status.json").read_text())["state"], "done")
+        self.assertEqual(relay.leases(self.d / "r"), {})
+
+    def test_hands_off_when_the_pinned_account_fills_up(self):
+        os.environ["FAKE_HANG"] = "6"
+        self.accounts([acct(5, 30), acct(6, 95)])
+        # 6 is over start_below at first: make it look fresh at pick time, full at the first poll.
+        rows = [acct(5, 30), acct(6, 10)]
+        self.accounts(rows)
+        import threading
+        threading.Timer(0.6, lambda: self.accounts([acct(5, 30), acct(6, 95)])).start()
+        code = relay.relay("/w.js", {"runId": "t2"}, self.d, 90, 95, 50, 0.2, 3, str(self.cswap), None, root=self.d / "r")
+        self.assertEqual(code, 0)
+        self.assertEqual((self.d / "launches").read_text().split(), ["6", "5"])
+        hops = json.loads((self.d / "r" / "t2" / "status.json").read_text())["hops"]
+        self.assertIn("5-hour window at 95%", hops[0]["ended"])
+
+
+if __name__ == "__main__":
+    unittest.main()
