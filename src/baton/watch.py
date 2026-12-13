@@ -252,7 +252,7 @@ def render(now: float, runs: list[dict], journals: list[dict], accounts: list[di
         line = "   "
         if r.get("account"):
             line += f"account #{r['account']}   5h {_bar(pct(a, 'fiveHour'), 10, p)}   week {pct(a, 'sevenDay'):.0f}%   "
-        line += p(f"hand-offs {len(r.get('hops', [])) - 1}   up {_dur(now - (_ts(r.get('startedAt')) or now))}", "dim")
+        line += p(f"hand-offs {max(0, len(r.get('hops', [])) - 1)}   up {_dur(now - (_ts(r.get('startedAt')) or now))}", "dim")
         out.append(line)
         j = next((x for x in journals if r.get("workflowId") and f"/{r['workflowId']}/" in x["path"]), None)
         if j:
