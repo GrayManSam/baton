@@ -16,7 +16,17 @@ FIX = Path(__file__).resolve().parent / "fixtures"
 BASIC = FIX / "transcripts" / "session-basic.jsonl"
 SESSION = "0f3c2a1e-0000-4000-8000-000000000001"
 NOW = dt.datetime(2026, 1, 1, 12, 0, tzinfo=dt.timezone.utc)
-VARS = ("CLAUDE_CONFIG_DIR", "BATON_RUN_ROOT", "BATON_STATE", "CLAUDE_CODE_SESSION_ID", "BATON_SLOT")
+VARS = (
+    "CLAUDE_CONFIG_DIR",
+    "GEMINI_CONFIG_DIR",
+    "AGY_CONFIG_DIR",
+    "AGY_APP_DATA_DIR",
+    "BATON_RUN_ROOT",
+    "BATON_STATE",
+    "CLAUDE_CODE_SESSION_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "BATON_SLOT",
+)
 
 
 class Env:
@@ -27,6 +37,9 @@ class Env:
         for k in VARS:
             os.environ.pop(k, None)
         os.environ["CLAUDE_CONFIG_DIR"] = str(self.root / "claude")
+        os.environ["GEMINI_CONFIG_DIR"] = str(self.root / "gemini")
+        os.environ["AGY_CONFIG_DIR"] = str(self.root / "gemini" / "config")
+        os.environ["AGY_APP_DATA_DIR"] = str(self.root / "gemini" / "antigravity-cli")
         os.environ["BATON_RUN_ROOT"] = str(self.root / "runs")
         os.environ["BATON_STATE"] = str(self.root / "state")
 

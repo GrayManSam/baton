@@ -8,7 +8,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from . import brief
+from . import agy, brief
 
 _WF_WT_NAME = re.compile(r"^(wf_[A-Za-z0-9_-]+)-\d+$")
 
@@ -338,6 +338,17 @@ def check_installation() -> dict:
 
 
 def _resume_calls_for_record(rec: dict, repo_hint: str | None) -> dict:
+    if rec.get("assistant") == "agy" or (rec.get("scriptPath") or "").endswith(".py"):
+        sp = rec.get("scriptPath") or f"<path to {rec['workflow']}.py>"
+        baton_id = rec.get("batonRunId") or "pick-a-run-id"
+        call = f'run_workflow(ScriptPath={json.dumps(sp)}, Description={json.dumps("Resume " + rec["workflow"])}, Args={{"runId": {json.dumps(baton_id)}}})'
+        conv_hint = f"agy --conversation={rec['session']}" if rec.get("session") else None
+        return {
+            "cdHint": f"cd {repo_hint}" if repo_hint else "",
+            "sameSession": conv_hint,
+            "newSession": call,
+        }
+
     sp = rec.get("scriptPath") or f"<path to {rec['workflow']}.js>"
     wf_id = rec["wfRunId"]
     baton_id = rec.get("batonRunId")
@@ -354,10 +365,14 @@ def _resume_calls_for_record(rec: dict, repo_hint: str | None) -> dict:
     }
 
 
-def find_interrupted_runs(cwd: str) -> list[dict]:
-    """Return interrupted Claude workflow runs plus uncompleted baton checkpoint runs."""
-    wf_records = scan_claude_workflows()
-    active_ids = {r["wfRunId"] for r in wf_records if "running" in r["status"]}
+def find_interrupted_runs(cwd: str, assistant: str = "claude") -> list[dict]:
+    """Return interrupted Claude / Antigravity workflow runs plus uncompleted baton checkpoint runs."""
+    wf_records: list[dict] = []
+    if assistant in ("claude", "all"):
+        wf_records.extend(scan_claude_workflows())
+    if assistant in ("agy", "all"):
+        wf_records.extend(agy.scan_agy_workflows(run_root()))
+    active_ids = {r["wfRunId"] for r in wf_records if r.get("wfRunId") and "running" in r["status"]}
     git_info = inspect_git_worktrees(cwd, active_ids)
     repo_hint = git_info["repo"]
 
@@ -387,7 +402,7 @@ def find_interrupted_runs(cwd: str) -> list[dict]:
         calls = _resume_calls_for_record(r, repo_hint)
         out.append({**r, "resume": calls})
 
-    # Also include baton checkpoint folders that weren't seen in recent wf_*.json records
+    # Also include baton checkpoint folders that weren't seen in recent records
     root = run_root()
     if root.is_dir():
         for wdir in sorted(root.iterdir()):
@@ -402,17 +417,45 @@ def find_interrupted_runs(cwd: str) -> list[dict]:
                 cks = _checkpoints(rdir)
                 if not cks:
                     continue
-                # Try locating saved script
-                sp = None
-                marker = f"const BATON_NAME = '{wdir.name}'"
-                for js in sorted((claude_dir() / "workflows").glob("*.js")):
+                run_meta: dict = {}
+                meta_file = rdir / "_run.json"
+                if meta_file.is_file():
                     try:
-                        if marker in js.read_text(encoding="utf-8"):
-                            sp = str(js)
-                            break
-                    except OSError:
-                        continue
+                        run_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        run_meta = {}
+                rec_assistant = str(run_meta.get("assistant") or "claude")
+                if assistant == "claude" and rec_assistant == "agy":
+                    continue
+                if assistant == "agy" and rec_assistant != "agy":
+                    continue
+
+                sp = None
+                if rec_assistant == "agy":
+                    py_marker = f'BATON_NAME = "{wdir.name}"'
+                    wf_py_dir = agy.agy_config_dir() / "workflows"
+                    if wf_py_dir.is_dir():
+                        for py in sorted(list(wf_py_dir.glob("*.py")) + list(wf_py_dir.glob("*/*.py"))):
+                            try:
+                                if py_marker in py.read_text(encoding="utf-8"):
+                                    sp = str(py)
+                                    break
+                            except OSError:
+                                continue
+                    new_call = f'run_workflow(ScriptPath={json.dumps(sp or f"<path to {wdir.name}.py>")}, Description={json.dumps("Resume " + wdir.name)}, Args={{"runId": {json.dumps(rdir.name)}}})'
+                else:
+                    marker = f"const BATON_NAME = '{wdir.name}'"
+                    for js in sorted((claude_dir() / "workflows").glob("*.js")):
+                        try:
+                            if marker in js.read_text(encoding="utf-8"):
+                                sp = str(js)
+                                break
+                        except OSError:
+                            continue
+                    new_call = f'Workflow({{scriptPath: {json.dumps(sp or f"<path to {wdir.name}.js>")}, args: {{runId: {json.dumps(rdir.name)}}}}})'
+
                 out.append({
+                    "assistant": rec_assistant,
                     "wfRunId": None,
                     "workflow": wdir.name,
                     "status": "checkpointed",
@@ -430,14 +473,101 @@ def find_interrupted_runs(cwd: str) -> list[dict]:
                     "resume": {
                         "cdHint": f"cd {repo_hint}" if repo_hint else "",
                         "sameSession": None,
-                        "newSession": f'Workflow({{scriptPath: {json.dumps(sp or f"<path to {wdir.name}.js>")}, args: {{runId: {json.dumps(rdir.name)}}}}})',
+                        "newSession": new_call,
                     },
                 })
     return out
 
 
+def _doctor_agy(cwd: str, limit: int, as_json: bool) -> tuple[dict, int]:
+    install = agy.check_agy_installation()
+    runs = agy.scan_agy_workflows(run_root(), limit=limit)
+    git_info = inspect_git_worktrees(cwd, set())
+    brief_path = brief.find_brief(cwd)
+
+    issues: list[str] = []
+    if not install["rules_installed"]:
+        issues.append("GEMINI.md lacks baton resume rules (fix: `baton rules --assistant agy --write`)")
+    if not install["gemini_md_under_24kb"]:
+        issues.append(f"GEMINI.md is {install['gemini_md_bytes']} bytes (exceeds Antigravity's 24,000-byte per-file rule cap)")
+    if install["hooks_missing"]:
+        issues.append(f"hooks.json is missing baton hooks: {', '.join(install['hooks_missing'])} (fix: `baton hooks --assistant agy --write`)")
+    if not install["skill_installed"]:
+        issues.append("/baton-handoff skill is not installed for Antigravity (fix: `baton skill --assistant agy --write`)")
+
+    outdated_wfs = [w["name"] for w in install["saved_workflows"] if not w["kit_version"] or not w["has_barrier_wrappers"]]
+    if outdated_wfs:
+        issues.append(f"{len(outdated_wfs)} saved AGY workflow(s) lack baton Python kit: {', '.join(outdated_wfs)} (fix: `baton apply ~/.gemini/config/workflows/*.py`)")
+
+    problem_runs = [r for r in runs if r["interrupted"] or r["causes"]]
+    report = {
+        "ok": len(issues) == 0 and len([r for r in runs if r["interrupted"]]) == 0,
+        "assistant": "agy",
+        "cwd": cwd,
+        "installation": install,
+        "git": git_info,
+        "brief": str(brief_path) if brief_path else None,
+        "issues": issues,
+        "recent_runs": runs[:limit],
+    }
+
+    if not as_json:
+        print(f"baton doctor (agy) — cwd: {cwd}")
+        print(f"  rules in GEMINI.md: {'yes' if install['rules_installed'] else 'NO  (run `baton rules --assistant agy --write`)'} ({install['gemini_md_bytes']}/24000 bytes)")
+        print(f"  handoff skill:      {'yes' if install['skill_installed'] else 'NO  (run `baton skill --assistant agy --write`)'}")
+        if not install["hooks_missing"]:
+            print(f"  hooks in hooks.json: yes ({', '.join(install['hooks_installed'])})")
+        else:
+            print(f"  hooks in hooks.json: missing {', '.join(install['hooks_missing'])}  (run `baton hooks --assistant agy --write`)")
+        if install["saved_workflows"]:
+            up = sum(1 for w in install["saved_workflows"] if w["kit_version"] and w["has_barrier_wrappers"])
+            print(f"  saved workflows:    {up}/{len(install['saved_workflows'])} on v0.0.4a+ Python kit")
+        print(f"  git repo:           {git_info['repo'] if git_info['is_git_repo'] else 'NONE'}")
+        print(f"  handoff brief:      {brief_path or 'none for this folder'}")
+
+        if problem_runs:
+            print("\nAntigravity workflow diagnostics (newest first):")
+            for r in problem_runs[:5]:
+                tag = f" ({r['wfRunId']})" if r.get("wfRunId") else ""
+                print(f"  - {r['workflow']}{tag} status={r['status']} checkpoints={r['checkpoints']}")
+                for c in r["causes"]:
+                    print(f"      cause: {c}")
+
+        if issues:
+            print("\nAction items:")
+            for item in issues:
+                print(f"  ! {item}")
+        else:
+            print("\nNo setup issues found.")
+
+    return report, (0 if report["ok"] else 1)
+
+
 def cmd_doctor(ns: argparse.Namespace) -> int:
     cwd = ns.cwd or os.getcwd()
+    assistant = getattr(ns, "assistant", "claude") or "claude"
+    if assistant == "agy":
+        rep, code = _doctor_agy(cwd, ns.limit, ns.json)
+        if ns.json:
+            print(json.dumps(rep, indent=2))
+        return code
+    if assistant == "all":
+        ns_claude = argparse.Namespace(cwd=cwd, limit=ns.limit, json=True, assistant="claude")
+        # Collect both reports cleanly
+        import io as _io
+        import contextlib as _cl
+        buf = _io.StringIO()
+        with _cl.redirect_stdout(buf):
+            rc_c = cmd_doctor(ns_claude)
+        rep_c = json.loads(buf.getvalue())
+        rep_a, rc_a = _doctor_agy(cwd, ns.limit, as_json=ns.json)
+        if ns.json:
+            print(json.dumps({"ok": rep_c["ok"] and rep_a["ok"], "claude": rep_c, "agy": rep_a}, indent=2))
+        else:
+            print()
+            cmd_doctor(argparse.Namespace(cwd=cwd, limit=ns.limit, json=False, assistant="claude"))
+        return 0 if (rc_c == 0 and rc_a == 0) else 1
+
     install = check_installation()
     runs = scan_claude_workflows(limit=ns.limit)
     active_ids = {r["wfRunId"] for r in runs if "running" in r["status"]}
@@ -524,9 +654,10 @@ def cmd_doctor(ns: argparse.Namespace) -> int:
 
 def cmd_resume(ns: argparse.Namespace) -> int:
     cwd = ns.cwd or os.getcwd()
-    items = find_interrupted_runs(cwd)
+    assistant = getattr(ns, "assistant", "claude") or "claude"
+    items = find_interrupted_runs(cwd, assistant=assistant)
     if ns.json:
-        print(json.dumps({"cwd": cwd, "interrupted": items}, indent=2))
+        print(json.dumps({"cwd": cwd, "assistant": assistant, "interrupted": items}, indent=2))
         return 0
     if not items:
         print("no interrupted or checkpointed runs found")
@@ -549,12 +680,14 @@ def cmd_resume(ns: argparse.Namespace) -> int:
 
 def add_parsers(sub) -> None:
     d = sub.add_parser("doctor", help="diagnose baton setup, git worktree collisions, and failed workflow runs")
+    d.add_argument("--assistant", choices=["claude", "agy", "all"], default="claude", help="target assistant (default: claude)")
     d.add_argument("--cwd", help="directory to check (defaults to current directory)")
-    d.add_argument("--limit", type=int, default=15, help="max recent Claude workflow runs to inspect")
+    d.add_argument("--limit", type=int, default=15, help="max recent workflow runs to inspect")
     d.add_argument("--json", action="store_true", help="print full diagnostic report as JSON")
     d.set_defaults(fn=cmd_doctor)
 
     r = sub.add_parser("resume", help="list interrupted or checkpointed runs and print the exact call to resume each")
+    r.add_argument("--assistant", choices=["claude", "agy", "all"], default="claude", help="target assistant (default: claude)")
     r.add_argument("--cwd", help="directory to check for git repo context")
     r.add_argument("--json", action="store_true", help="print interrupted runs as JSON")
     r.set_defaults(fn=cmd_resume)

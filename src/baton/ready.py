@@ -8,7 +8,7 @@ import os
 import time
 from pathlib import Path
 
-from . import brief
+from . import agy, brief
 
 DEFAULT_WARM_SECONDS = 3600
 DEFAULT_BUDGET = 60000
@@ -79,10 +79,10 @@ def evaluate(
     budget: int = DEFAULT_BUDGET,
     quiet_seconds: float = DEFAULT_QUIET_SECONDS,
     now_ts: float | None = None,
+    assistant: str = "claude",
 ) -> dict:
-    """Inspect recent Claude transcripts and return switch-readiness metrics."""
+    """Inspect recent Claude Code and/or Antigravity transcripts and return switch-readiness metrics."""
     now = time.time() if now_ts is None else now_ts
-    projects = brief.claude_dir() / "projects"
 
     warm_tokens = 0
     warm_conversations = 0
@@ -92,36 +92,74 @@ def evaluate(
     busy = False
     all_just_compacted = True
 
-    if projects.is_dir():
-        # Include top-level session transcripts and subagent transcripts for busy detection
-        all_jsonl = list(projects.glob("*/*.jsonl")) + list(projects.glob("*/*/subagents/**/*.jsonl"))
-        for p in all_jsonl:
-            try:
-                st = p.stat()
-            except OSError:
+    if assistant in ("claude", "all"):
+        projects = brief.claude_dir() / "projects"
+        if projects.is_dir():
+            # Include top-level session transcripts and subagent transcripts for busy detection
+            all_jsonl = list(projects.glob("*/*.jsonl")) + list(projects.glob("*/*/subagents/**/*.jsonl"))
+            for p in all_jsonl:
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                age = max(0.0, now - st.st_mtime)
+                if newest_write_age is None or age < newest_write_age:
+                    newest_write_age = age
+                if age < quiet_seconds:
+                    busy = True
+
+                # Only top-level session files represent warm main-thread conversation caches
+                is_subagent = "subagents" in p.parts
+                if is_subagent or age > warm_seconds:
+                    continue
+
+                ctx = brief._tail_context(p) or 0
+                c_age = _last_compaction_age(p, now)
+                if c_age is not None and (newest_compact_age is None or c_age < newest_compact_age):
+                    newest_compact_age = c_age
+
+                if ctx > 0:
+                    warm_conversations += 1
+                    warm_tokens += ctx
+                    largest_context = max(largest_context, ctx)
+                    if not _last_event_is_compaction(p):
+                        all_just_compacted = False
+
+    if assistant in ("agy", "all"):
+        _, depth_map = agy._conversation_workspaces()
+        for app_dir in agy.agy_app_dirs():
+            brain = app_dir / "brain"
+            if not brain.is_dir():
                 continue
-            age = max(0.0, now - st.st_mtime)
-            if newest_write_age is None or age < newest_write_age:
-                newest_write_age = age
-            if age < quiet_seconds:
-                busy = True
+            for p in brain.glob("*/.system_generated/logs/transcript.jsonl"):
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                age = max(0.0, now - st.st_mtime)
+                if newest_write_age is None or age < newest_write_age:
+                    newest_write_age = age
+                if age < quiet_seconds:
+                    busy = True
 
-            # Only top-level session files represent warm main-thread conversation caches
-            is_subagent = "subagents" in p.parts
-            if is_subagent or age > warm_seconds:
-                continue
+                cid = p.parent.parent.parent.name
+                is_subagent = depth_map.get(cid, 0) > 0
+                if is_subagent or age > warm_seconds:
+                    continue
 
-            ctx = brief._tail_context(p) or 0
-            c_age = _last_compaction_age(p, now)
-            if c_age is not None and (newest_compact_age is None or c_age < newest_compact_age):
-                newest_compact_age = c_age
+                ctx_opt, just_compacted, last_c_ts = agy.agy_tail_context_and_compaction(p, brief.TAIL_BYTES)
+                ctx = ctx_opt or 0
+                if last_c_ts is not None:
+                    c_age = max(0.0, now - last_c_ts)
+                    if newest_compact_age is None or c_age < newest_compact_age:
+                        newest_compact_age = c_age
 
-            if ctx > 0:
-                warm_conversations += 1
-                warm_tokens += ctx
-                largest_context = max(largest_context, ctx)
-                if not _last_event_is_compaction(p):
-                    all_just_compacted = False
+                if ctx > 0:
+                    warm_conversations += 1
+                    warm_tokens += ctx
+                    largest_context = max(largest_context, ctx)
+                    if not just_compacted:
+                        all_just_compacted = False
 
     reasons: list[str] = []
     if busy:
@@ -148,6 +186,7 @@ def cmd_ready(ns: argparse.Namespace) -> int:
             warm_seconds=ns.warm_seconds,
             budget=ns.budget,
             quiet_seconds=ns.quiet_seconds,
+            assistant=getattr(ns, "assistant", "claude") or "claude",
         )
     except Exception as e:  # noqa: BLE001
         print(f"baton: ready check failed: {e}", file=os.sys.stderr)
@@ -166,6 +205,7 @@ def cmd_ready(ns: argparse.Namespace) -> int:
 
 def add_parser(sub) -> None:
     p = sub.add_parser("ready", help="exit 0 when now is a cheap moment to switch accounts, 2 when busy or cache-warm")
+    p.add_argument("--assistant", choices=["claude", "agy", "all"], default="claude", help="transcript store to evaluate (default: claude)")
     p.add_argument("--warm-seconds", type=float, default=DEFAULT_WARM_SECONDS, help="cache TTL window in seconds (default 3600)")
     p.add_argument("--budget", type=int, default=DEFAULT_BUDGET, help="max warm context tokens for an optional switch (default 60000)")
     p.add_argument("--quiet-seconds", type=float, default=DEFAULT_QUIET_SECONDS, help="minimum seconds since last transcript write (default 20)")

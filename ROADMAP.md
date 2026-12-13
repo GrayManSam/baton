@@ -1,6 +1,6 @@
 # Roadmap
 
-baton is early (`0.0.3a`). This page lists what's done, what's next, and what
+baton is early (`0.0.4a`). This page lists what's done, what's next, and what
 we'd like to reach. Nothing below the first section is a promise.
 
 ## Where baton is now
@@ -44,6 +44,17 @@ we'd like to reach. Nothing below the first section is a promise.
   workflow journals) and `baton resume` (lists failed/stopped/checkpointed
   runs and prints exact resume calls).
 
+### Done in 0.0.4a
+
+- **Antigravity (`agy`) full adapter.** Python `run_workflow` kit (`step`,
+  `step_all`, `step_parallel`, `step_pipeline`, single-turn + multi-turn agent
+  checkpoints in the shared `<runRoot>/<workflow>/<runId>/<key>.json` format),
+  `baton apply FILE.py`, AST-based `baton lint FILE.py`, `transcript.jsonl` +
+  `conversation_summaries.db` reader for `baton brief snap` and `baton ready`,
+  strict camelCase protojson hooks for `hooks.json`, `GEMINI.md` rules with
+  24 KB cap enforcement, and `baton doctor` / `baton resume` support via
+  `--assistant agy|all`.
+
 ## Next: cheaper account switches (Claude Code)
 
 A new account starts with a cold prompt cache, so a switch in the middle of a
@@ -54,9 +65,8 @@ long conversation re-sends the whole context at full price.
   a user-supplied usage command says an account move is near, telling Claude
   to write the brief and compact. Once per session per condition. This adds
   the `UserPromptSubmit` entry to `baton hooks`.
-- **F8 Other CLIs.** Transcript readers for Codex, Grok, agy and Copilot, so
-  `snap` and `ready` work outside Claude Code, plus brief injection recipes
-  for each.
+- **F8 Other CLIs.** Antigravity (`agy`) is done in `0.0.4a`; next are
+  transcript readers and adapters for Codex, Grok Build, and GitHub Copilot.
 - **Idempotent steps.** Helpers that let a step skip work it already did on
   disk, such as an existing branch or worktree.
 - **Cost report.** Cache-write and cache-read tokens before and after each
@@ -73,7 +83,7 @@ multi-account behaviour against its current release.
 | Assistant | What baton would add |
 |---|---|
 | **Codex CLI** | Step checkpoints and resume rules for multi-step jobs (in `AGENTS.md`), mapped onto Codex's own session resume. |
-| **Antigravity (`agy`)** | Checkpoints and resume rules for agent runs, plus handoff briefs between sign-ins. |
+| **Antigravity (`agy`)** | **Done in `0.0.4a`:** Python `run_workflow` checkpoints, AST lint, `transcript.jsonl` snap/ready, `hooks.json` protojson hooks, `GEMINI.md` rules, and `doctor`/`resume`. |
 | **Grok Build** | Checkpoints and resume rules for long build jobs, plus handoff briefs. |
 | **GitHub Copilot CLI** | Checkpoints and resume rules for agent sessions, plus handoff briefs between accounts or seats. |
 

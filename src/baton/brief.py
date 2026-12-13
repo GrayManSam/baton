@@ -1,13 +1,13 @@
 """Handoff briefs: a short Markdown note a fresh session reads instead of the old transcript.
 
 Three parts:
-  snap   mechanical facts parsed from the Claude Code transcript plus git (no model tokens)
+  snap   mechanical facts parsed from the Claude Code or Antigravity (`agy`) transcript plus git (no model tokens)
   write  model-written sections from stdin, merged with the newest snap, capped and stored
   show   print the brief for the nearest project (also used by the SessionStart hook)
 
 Paths: briefs live under $BATON_STATE/briefs/<project-key>/ (default
 $XDG_STATE_HOME/baton or ~/.local/state/baton). Transcripts are found under
-$CLAUDE_CONFIG_DIR/projects (default ~/.claude/projects).
+$CLAUDE_CONFIG_DIR/projects (Claude Code) or ~/.gemini/<appDataDir>/brain (Antigravity).
 """
 from __future__ import annotations
 
@@ -18,6 +18,8 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+
+from . import agy
 
 SNAP_VERSION = 1
 DEFAULT_MAX_BYTES = 8192
@@ -121,17 +123,31 @@ def _redact_all(v):
 
 
 # ── transcript discovery ─────────────────────────────────────────────────────
-def find_transcript(session: str | None = None, cwd: str | None = None) -> Path | None:
-    projects = claude_dir() / "projects"
-    if session:
-        hits = sorted(projects.glob(f"*/{glob_escape(session)}.jsonl"), key=_mtime, reverse=True)
-        return hits[0] if hits else None
-    if cwd:
-        d = projects / slug(cwd)
-        hits = sorted(d.glob("*.jsonl"), key=_mtime, reverse=True) if d.is_dir() else []
-        if hits:
-            return hits[0]
-    return None
+def find_transcript(session: str | None = None, cwd: str | None = None, assistant: str = "auto") -> Path | None:
+    claude_hit: Path | None = None
+    agy_hit: Path | None = None
+
+    if assistant in ("auto", "claude"):
+        projects = claude_dir() / "projects"
+        if session:
+            hits = sorted(projects.glob(f"*/{glob_escape(session)}.jsonl"), key=_mtime, reverse=True)
+            claude_hit = hits[0] if hits else None
+        elif cwd:
+            d = projects / slug(cwd)
+            hits = sorted(d.glob("*.jsonl"), key=_mtime, reverse=True) if d.is_dir() else []
+            if hits:
+                claude_hit = hits[0]
+
+    if assistant in ("auto", "agy"):
+        agy_hit = agy.find_agy_transcript(session, cwd)
+
+    if assistant == "claude":
+        return claude_hit
+    if assistant == "agy":
+        return agy_hit
+    if claude_hit and agy_hit:
+        return agy_hit if _mtime(agy_hit) > _mtime(claude_hit) else claude_hit
+    return claude_hit or agy_hit
 
 
 def glob_escape(s: str) -> str:
@@ -161,7 +177,9 @@ _META_NAME = re.compile(r"export const meta\s*=\s*\{[^}]*?\bname:\s*(['\"`])(.+?
 
 
 def parse_transcript(path: Path) -> dict:
-    """Return the mechanical facts in one transcript. Unknown record types are ignored."""
+    """Return the mechanical facts in one transcript (Claude Code or Antigravity). Unknown record types are ignored."""
+    if agy.is_agy_transcript(path):
+        return agy.parse_agy_transcript(path)
     files: list[str] = []
     runs: dict[str, dict] = {}  # tool_use id -> run
     run_order: list[str] = []
@@ -493,8 +511,17 @@ def as_prompt(body: str) -> str:
 
 # ── commands ─────────────────────────────────────────────────────────────────
 def cmd_snap(ns) -> int:
-    session = ns.session or (None if ns.transcript else os.environ.get("CLAUDE_CODE_SESSION_ID"))
-    t = Path(ns.transcript) if ns.transcript else find_transcript(session, ns.cwd or os.getcwd())
+    assistant = getattr(ns, "assistant", "auto") or "auto"
+    env_session = None
+    if not ns.transcript:
+        if assistant == "agy":
+            env_session = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        elif assistant == "claude":
+            env_session = os.environ.get("CLAUDE_CODE_SESSION_ID")
+        else:
+            env_session = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+    session = ns.session or env_session
+    t = Path(ns.transcript) if ns.transcript else find_transcript(session, ns.cwd or os.getcwd(), assistant=assistant)
     if not t or not t.is_file():
         print("baton: no transcript found (give --transcript PATH or --session ID)", file=sys.stderr)
         return 1
@@ -512,7 +539,12 @@ def cmd_write(ns) -> int:
     key = project_key(cwd)
     kdir = briefs_dir() / key
     snap = latest_snap(kdir)
-    session = (snap or {}).get("session") or os.environ.get("CLAUDE_CODE_SESSION_ID") or "unknown"
+    session = (
+        (snap or {}).get("session")
+        or os.environ.get("CLAUDE_CODE_SESSION_ID")
+        or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        or "unknown"
+    )
     now = now_utc()
     text, overflow = compose(sys.stdin.read(), snap, session, Path(project_root(cwd)).name, now,
                              os.environ.get("BATON_SLOT"))
@@ -551,8 +583,106 @@ def cmd_show(ns) -> int:
     return 0
 
 
-def _hook(event: str, data: dict, max_age_hours: float) -> str | None:
+def _is_agy_hook_payload(data: dict, assistant: str) -> bool:
+    if assistant == "agy":
+        return True
+    if assistant == "claude":
+        return False
+    return any(k in data for k in ("conversationId", "workspacePaths", "hookEventName", "transcriptPath", "artifactDirectoryPath", "invocationNum", "terminationReason"))
+
+
+def _agy_cwd_from_payload(data: dict) -> str:
+    if isinstance(data.get("cwd"), str) and data["cwd"]:
+        return data["cwd"]
+    wps = data.get("workspacePaths")
+    if isinstance(wps, list) and wps and isinstance(wps[0], str) and wps[0]:
+        return wps[0]
+    return os.getcwd()
+
+
+def _hook_agy(event: str, data: dict, max_age_hours: float) -> str:
+    """Antigravity strict protojson hook handler. Always returns valid protojson for the event."""
+    cwd = _agy_cwd_from_payload(data)
+    if not isinstance(cwd, str):
+        return "{}"
+    session = str(data.get("conversationId") or "")
+
+    if event == "session-start":
+        p = find_brief(cwd)
+        if not p:
+            return "{}"
+        b = read_brief(p)
+        if session and b["session"] == session:
+            return "{}"
+        if (now_utc() - b["written"]).total_seconds() > max_age_hours * 3600:
+            return "{}"
+        return json.dumps({
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": as_prompt(b["body"]),
+                    }
+                }
+            ]
+        })
+
+    if event == "pre-invocation":
+        # Debounce strictly to invocationNum == 0 and record state in artifactDirectoryPath/scratch/.baton_hook_state.json
+        if int(data.get("invocationNum") or 0) != 0:
+            return "{}"
+        p = find_brief(cwd)
+        if not p:
+            return "{}"
+        b = read_brief(p)
+        if session and b["session"] == session:
+            return "{}"
+        if (now_utc() - b["written"]).total_seconds() > max_age_hours * 3600:
+            return "{}"
+        art_dir = data.get("artifactDirectoryPath")
+        stamp = b["written"].isoformat()
+        if isinstance(art_dir, str) and art_dir:
+            state_file = Path(art_dir) / "scratch" / ".baton_hook_state.json"
+            seen: dict = {}
+            if state_file.is_file():
+                try:
+                    seen = json.loads(state_file.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    seen = {}
+            if isinstance(seen, dict) and seen.get(session) == stamp:
+                return "{}"
+            if isinstance(seen, dict) and session:
+                seen[session] = stamp
+                try:
+                    atomic_write(state_file, json.dumps(seen))
+                except OSError:
+                    pass
+        return json.dumps({
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": as_prompt(b["body"]),
+                    }
+                }
+            ],
+            "terminationBehavior": "",
+        })
+
+    if event in ("stop", "pre-compact", "post-compact"):
+        tp = data.get("transcriptPath")
+        t = Path(tp) if isinstance(tp, str) and tp else find_transcript(session or None, cwd, assistant="agy")
+        if t and t.is_file():
+            write_snap(snapshot(t, cwd))
+        return "{}"
+
+    return "{}"
+
+
+def _hook(event: str, data: dict, max_age_hours: float, assistant: str = "auto") -> str | None:
+    if _is_agy_hook_payload(data, assistant):
+        return _hook_agy(event, data, max_age_hours)
     cwd = data.get("cwd") or os.getcwd()
+    if not isinstance(cwd, str):
+        return None
     session = data.get("session_id") or ""
     if event == "session-start":
         if data.get("source") not in ("startup", "clear"):
@@ -568,7 +698,7 @@ def _hook(event: str, data: dict, max_age_hours: float) -> str | None:
         return json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": as_prompt(b["body"])}})
     if event in ("stop", "pre-compact", "post-compact"):
         tp = data.get("transcript_path")
-        t = Path(tp) if tp else find_transcript(session or None, cwd)
+        t = Path(tp) if tp else find_transcript(session or None, cwd, assistant="claude")
         if t and t.is_file():
             write_snap(snapshot(t, cwd))
         return None
@@ -577,16 +707,29 @@ def _hook(event: str, data: dict, max_age_hours: float) -> str | None:
 
 def cmd_hook(ns) -> int:
     """Hook entry point. Never fails and never prints anything except a valid hook answer."""
+    assistant = getattr(ns, "assistant", "auto") or "auto"
     try:
         data = json.loads(sys.stdin.read() or "null")
         if not isinstance(data, dict):
+            if assistant == "agy":
+                sys.stdout.write("{}\n")
             return 0
-        out = _hook(ns.event, data, ns.max_age_hours)
+        out = _hook(ns.event, data, ns.max_age_hours, assistant=assistant)
         if out:
             sys.stdout.write(out + "\n")
     except BaseException:  # noqa: BLE001 - a hook must never block a session
-        pass
+        if assistant == "agy":
+            with suppress_io_error():
+                sys.stdout.write("{}\n")
     return 0
+
+
+class suppress_io_error:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return True
 
 
 def add_parser(sub) -> None:
@@ -596,6 +739,7 @@ def add_parser(sub) -> None:
     s.add_argument("--transcript")
     s.add_argument("--session")
     s.add_argument("--cwd")
+    s.add_argument("--assistant", choices=["auto", "claude", "agy"], default="auto", help="which assistant's transcript store to search")
     s.add_argument("--json", action="store_true", help="print the snapshot")
     s.set_defaults(fn=cmd_snap)
     w = bs.add_parser("write", help="merge sections from stdin with the newest snapshot into latest.md")
@@ -606,7 +750,8 @@ def add_parser(sub) -> None:
     sh.add_argument("--cwd")
     sh.add_argument("--format", choices=["md", "prompt", "json"], default="md")
     sh.set_defaults(fn=cmd_show)
-    h = bs.add_parser("hook", help="Claude Code hook entry point; reads hook JSON on stdin")
-    h.add_argument("event", choices=["session-start", "stop", "pre-compact", "post-compact"])
+    h = bs.add_parser("hook", help="Claude Code or Antigravity hook entry point; reads hook JSON on stdin")
+    h.add_argument("event", choices=["session-start", "stop", "pre-compact", "post-compact", "pre-invocation"])
+    h.add_argument("--assistant", choices=["auto", "claude", "agy"], default="auto", help="hook protocol (auto-detected from payload keys)")
     h.add_argument("--max-age-hours", type=float, default=MAX_AGE_HOURS)
     h.set_defaults(fn=cmd_hook)

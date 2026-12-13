@@ -1,37 +1,36 @@
 # baton
 
-**Keep Claude Code workflows running when your Claude account changes mid-run.**
+**Keep Claude Code and Antigravity (`agy`) workflows running when your account changes or hits a quota limit mid-run.**
 
-Long multi-agent workflows in Claude Code can run for an hour or more. If
-your login changes partway through, for example because an account switcher
-rotated you onto another account near a usage limit, Claude Code refuses
-that session's requests until you send a message to choose the account.
-Every agent in flight at that moment fails. Some come back empty. Some
-come back with a limit notice as their "answer", which then flows into the
-next stage as if it were real work.
+Long multi-agent workflows in Claude Code and Antigravity (`agy`) can run for an hour or more. If
+your login changes partway through, or an account hits a usage/quota limit
+(`RESOURCE_EXHAUSTED` / HTTP 429), in-flight agents stop, come back empty, or
+return a limit notice as if it were real work.
 
 baton makes those runs pick up where they stopped:
 
-- **Checkpoints.** Each finished step saves its result to disk. Run the
-  workflow again with the same `runId`, in this session or a new one, on any
-  account, and finished steps are reused instead of redone.
-- **Honest failures.** An empty result or a limit or account notice counts
-  as a failure. baton retries once, then stops with a message that says how
-  to resume.
-- **Rules for Claude.** One command adds a short section to your
-  `CLAUDE.md` that tells Claude how to find and resume interrupted runs
-  without asking.
+- **Checkpoints.** Each finished step saves its result to disk under one shared
+  format (`<run root>/<workflow>/<runId>/<key>.json`). Run the workflow again
+  with the same `runId`, in this session or a new one, on any account, and
+  finished steps are reused instead of redone.
+- **Honest failures.** An empty result, a quota/HTTP 429 error, or a limit or
+  account notice counts as a failure. baton retries once, then stops with a
+  message that says how to resume.
+- **Rules for Claude and Antigravity.** One command adds a short section to your
+  `CLAUDE.md` or `GEMINI.md` that tells the assistant how to find and resume
+  interrupted runs without asking.
 - **Handoff briefs.** A short note, under 8 KB, that a fresh session reads
   instead of the old transcript: the goal, decisions, open tasks, and the
   runs and files the session touched. Hooks keep the mechanical part up to
-  date for free, and a new session picks the brief up on its own.
+  date for free in both Claude Code (`settings.json`) and Antigravity
+  (`hooks.json`), and a new session picks the brief up on its own.
 
 It's one small Python CLI, with no dependencies and no service. It works
 with or without an account switcher.
 
-> Alpha software (`0.0.3a`). Commands and file formats can change before 1.0.
-> The [roadmap](ROADMAP.md) shows what's next, including Codex, Antigravity,
-> Grok Build and GitHub Copilot.
+> Alpha software (`0.0.4a`). Commands and file formats can change before 1.0.
+> The [roadmap](ROADMAP.md) shows what's next, including Codex, Grok Build
+> and GitHub Copilot.
 
 ## Contents
 
@@ -69,6 +68,8 @@ baton runs on Linux and macOS.
 
 ## Quick start
 
+### Claude Code (`.js` workflows)
+
 ```sh
 # 1. Add the kit to your saved workflows (it keeps a copy of each original)
 baton apply ~/.claude/workflows/*.js
@@ -78,7 +79,21 @@ baton rules --write        # adds a marked section to ~/.claude/CLAUDE.md
 
 # 3. Optional: handoff briefs for fresh sessions
 baton skill --write        # installs the /baton-handoff skill
-baton hooks                # prints the hook settings to add (see "Install the hooks")
+baton hooks --write        # merges SessionStart/Stop/PreCompact/PostCompact into ~/.claude/settings.json
+```
+
+### Antigravity (`agy` Python `run_workflow` scripts)
+
+```sh
+# 1. Add the Python kit to your workflow scripts (supports single-turn and multi-turn agents)
+baton apply ~/.gemini/config/workflows/*.py
+
+# 2. Add resume rules (<2 KB, enforces AGY's 24 KB GEMINI.md cap)
+baton rules --assistant agy --write        # updates ~/.gemini/config/GEMINI.md
+
+# 3. Install the /baton-handoff skill and strict protojson hooks
+baton skill --assistant agy --write        # writes ~/.gemini/config/skills/baton-handoff/SKILL.md
+baton hooks --assistant agy --write        # merges SessionStart & Stop into ~/.gemini/config/hooks.json
 ```
 
 From then on, start saved workflows with a run ID:
@@ -323,24 +338,23 @@ baton depends on neither, and works alongside both.
 
 | Command | What it does |
 |---|---|
-| `baton apply FILE.js...` | Add or refresh the kit and route `agent(`, `parallel(` and `pipeline(` calls through `step(`, `stepParallel(` and `stepPipeline(`. Keeps the first original under `~/.claude/baton/backups/`. Use `--no-backup` to skip that. |
-| `baton lint FILE.js... [--json] [--strict]` | Check workflow scripts for raw `agent`/`parallel`/`pipeline` calls, `JSON.stringify` prompt payloads, missing labels/schemas, wide fan-outs and ephemeral scratchpad paths. |
-| `baton doctor [--cwd DIR] [--json]` | Diagnose missing hooks/rules/skills, non-git `cwd`, leftover `.claude/worktrees/wf_*` copies, and root causes in recent Claude workflow journals. |
-| `baton resume [--cwd DIR] [--json]` | Find interrupted or checkpointed runs across sessions and print the exact `Workflow(...)` call to resume each one. |
-| `baton ready [--json]` | Exit 0 when now is a cheap moment to switch accounts (idle, cold/small context or just compacted), 2 when busy or cache-warm. |
+| `baton apply FILE.js\|FILE.py...` | Add or refresh the JS kit (`.js`) or Python kit (`.py`), routing `agent(`, `parallel(` and `pipeline(` through `step(`, `stepParallel`/`step_parallel` and `stepPipeline`/`step_pipeline`. Keeps the first original under `~/.claude/baton/backups/` or `~/.gemini/baton/backups/`. |
+| `baton lint FILE.js\|FILE.py... [--json] [--strict]` | Check Claude (`.js`) or Antigravity (`.py`) workflow scripts for raw `agent`/`parallel`/`pipeline` calls, `JSON.stringify`/`json.dumps` prompt payloads, missing labels/roles/schemas, wide fan-outs and ephemeral scratch paths. |
+| `baton doctor [--assistant claude\|agy\|all] [--cwd DIR] [--json]` | Diagnose missing hooks/rules/skills, rule file size limits, non-git `cwd`, leftover `.claude/worktrees/wf_*` copies, and root causes in recent Claude or Antigravity workflow runs. |
+| `baton resume [--assistant claude\|agy\|all] [--cwd DIR] [--json]` | Find interrupted or checkpointed runs across sessions and print the exact `Workflow(...)` or `run_workflow(...)` call to resume each one. |
+| `baton ready [--assistant claude\|agy\|all] [--json]` | Exit 0 when now is a cheap moment to switch accounts (idle, cold/small context or just compacted), 2 when busy or cache-warm. |
 | `baton runs` | List runs, newest first. |
 | `baton runs NAME` | List one workflow's runs. |
 | `baton runs NAME ID` | List one run's checkpoints. |
-| `baton runs NAME ID --resume-hint` | Print the exact `Workflow(...)` call that resumes the run, and the brief's path. |
-| `baton brief snap [--transcript PATH \| --session ID] [--cwd DIR] [--json]` | Snapshot the session's files, runs, tasks and git state. With no option it uses the current Claude Code session. |
+| `baton runs NAME ID --resume-hint` | Print the exact `Workflow(...)` or `run_workflow(...)` call that resumes the run, and the brief's path. |
+| `baton brief snap [--assistant auto\|claude\|agy] [--transcript PATH \| --session ID] [--cwd DIR] [--json]` | Snapshot the session's files, runs, tasks and git state from Claude Code or Antigravity transcripts. |
 | `baton brief write [--cwd DIR] [--max-bytes 8192]` | Read sections on stdin, add the snapshot sections, and save the brief. |
 | `baton brief show [--cwd DIR] [--format md\|prompt\|json]` | Print the brief for this folder or the nearest parent that has one. |
-| `baton brief hook EVENT` | Hook entry point (`session-start`, `stop`, `pre-compact`, `post-compact`). Reads the hook's JSON on stdin. |
-| `baton skill [--write]` | Print the `/baton-handoff` skill, or install it to `~/.claude/skills/baton-handoff/SKILL.md`. |
-| `baton hooks [--write]` | Print the hook settings, or merge them into `~/.claude/settings.json`. |
-| `baton rules` | Print the resume rules. |
-| `baton rules --write` | Add or refresh them in `~/.claude/CLAUDE.md` between `baton:rules` markers, leaving the rest of the file alone. |
-| `baton kit` | Print the kit. |
+| `baton brief hook EVENT [--assistant auto\|claude\|agy]` | Hook entry point (`session-start`, `stop`, `pre-compact`, `post-compact`, `pre-invocation`). Auto-detects Claude JSON vs Antigravity camelCase protojson. |
+| `baton skill [--assistant claude\|agy\|all] [--write]` | Print the `/baton-handoff` skill, or install it to `~/.claude/skills/` and/or `~/.gemini/config/skills/`. |
+| `baton hooks [--assistant claude\|agy\|all] [--write]` | Print the hook settings, or merge them into `~/.claude/settings.json` and/or `~/.gemini/config/hooks.json`. |
+| `baton rules [--assistant claude\|agy\|all] [--write]` | Print the resume rules, or add/refresh them in `CLAUDE.md` and/or `GEMINI.md` between `baton:rules` markers. |
+| `baton kit [--assistant claude\|agy]` | Print the JavaScript (`claude`) or Python (`agy`) workflow kit. |
 
 Settings, all optional:
 
@@ -348,7 +362,9 @@ Settings, all optional:
 |---|---|---|
 | `BATON_RUN_ROOT` | `$XDG_DATA_HOME/baton/runs` or `~/.local/share/baton/runs` | Where checkpoints go. It's baked into the kit when you run `apply`. |
 | `BATON_STATE` | `$XDG_STATE_HOME/baton` or `~/.local/state/baton` | Where snapshots and briefs go. |
-| `CLAUDE_CONFIG_DIR` | `~/.claude` | Where `CLAUDE.md`, `settings.json`, skills, transcripts and the backups are. |
+| `CLAUDE_CONFIG_DIR` | `~/.claude` | Where `CLAUDE.md`, `settings.json`, skills, transcripts and Claude backups are. |
+| `GEMINI_CONFIG_DIR` | `~/.gemini` | Root Gemini/Antigravity folder (`config/`, `antigravity-cli/`, backups). |
+| `AGY_CONFIG_DIR` | `~/.gemini/config` | Where Antigravity `GEMINI.md`, `hooks.json`, `skills/`, and `workflows/` live. |
 | `BATON_SLOT` | unset | If set, `brief write` adds it to the brief's title, for example the account slot number. |
 
 A workflow can override the location per run with `args.runRoot` or

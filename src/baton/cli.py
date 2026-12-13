@@ -1,18 +1,18 @@
-"""baton: keep Claude Code workflows running across account switches.
+"""baton: keep Claude Code and Antigravity (`agy`) workflows running across account switches.
 
 Commands:
-  baton apply FILE.js...        inject or refresh the kit in workflow scripts
-  baton lint FILE.js...         check workflow scripts for durable-execution anti-patterns
-  baton doctor                  diagnose setup, worktree collisions, and failed workflow runs
-  baton resume                  list interrupted runs and print exact calls to resume them
-  baton ready [--json]          exit 0 when now is a cheap moment to switch accounts, 2 when not
-  baton runs [NAME [ID]]        list runs, one workflow's runs, or one run's checkpoints
-  baton runs NAME ID --resume-hint   print the exact call that resumes a run
-  baton brief snap|write|show|hook   handoff briefs for a fresh session
-  baton skill [--write]         print (or install) the /baton-handoff skill
-  baton hooks [--write]         print (or merge into settings.json) the hook settings
-  baton rules [--write]         print (or add to ~/.claude/CLAUDE.md) the resume rules
-  baton kit                     print the kit to stdout
+  baton apply FILE.js|FILE.py...   inject or refresh the kit in Claude (.js) or Antigravity (.py) workflows
+  baton lint FILE.js|FILE.py...    check workflow scripts for durable-execution anti-patterns
+  baton doctor [--assistant ...]   diagnose setup, worktree collisions, and failed workflow runs
+  baton resume [--assistant ...]   list interrupted runs and print exact calls to resume them
+  baton ready [--assistant ...]    exit 0 when now is a cheap moment to switch accounts, 2 when not
+  baton runs [NAME [ID]]           list runs, one workflow's runs, or one run's checkpoints
+  baton runs NAME ID --resume-hint print the exact call that resumes a run
+  baton brief snap|write|show|hook handoff briefs for a fresh session (Claude Code & Antigravity)
+  baton skill [--assistant ...] [--write]   print (or install) the /baton-handoff skill
+  baton hooks [--assistant ...] [--write]   print (or merge into settings.json / hooks.json) hook settings
+  baton rules [--assistant ...] [--write]   print (or add to CLAUDE.md / GEMINI.md) resume rules
+  baton kit [--assistant claude|agy]        print the workflow kit to stdout
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ import sys
 from importlib import resources
 from pathlib import Path
 
-from . import __version__, brief, doctor, hooks, lint, ready
+from . import __version__, agy, brief, doctor, hooks, lint, ready
 
 START = "// ── baton kit v"
 END = "// ── end baton kit"
@@ -80,13 +80,21 @@ def inject(src: str, kit: str) -> tuple[str, int]:
 
 
 def cmd_apply(ns: argparse.Namespace) -> int:
-    kit = kit_text().replace("__BATON_RUN_ROOT__", str(run_root()))
-    backups = claude_dir() / "baton" / "backups"
+    js_kit = kit_text().replace("__BATON_RUN_ROOT__", str(run_root()))
+    py_kit = agy.kit_py_text().replace("__BATON_RUN_ROOT__", str(run_root()))
+    assistant = getattr(ns, "assistant", "auto") or "auto"
     status = 0
     for name in ns.files:
         p = Path(name)
+        is_py = assistant == "agy" or (assistant == "auto" and p.suffix == ".py")
         try:
-            out, n = inject(p.read_text(encoding="utf-8"), kit)
+            src = p.read_text(encoding="utf-8")
+            if is_py:
+                out, n = agy.inject_py(src, py_kit, p)
+                backups = agy.gemini_dir() / "baton" / "backups"
+            else:
+                out, n = inject(src, js_kit)
+                backups = claude_dir() / "baton" / "backups"
         except (OSError, ValueError) as e:
             print(f"{name}: {e}", file=sys.stderr)
             status = 1
@@ -114,7 +122,7 @@ def cmd_runs(ns: argparse.Namespace) -> int:
     if ns.id:
         d = root / ns.name / ns.id
         if ns.resume_hint:
-            print(resume_hint(ns.name, ns.id, d), end="")
+            print(resume_hint(ns.name, ns.id, d, assistant=getattr(ns, "assistant", "auto") or "auto"), end="")
             return 0
         if not d.is_dir():
             print(f"no run at {d}", file=sys.stderr)
@@ -131,8 +139,8 @@ def cmd_runs(ns: argparse.Namespace) -> int:
     return 0
 
 
-def _find_script(name: str, run_id: str) -> tuple[str | None, str | None, Path | None]:
-    """(scriptPath, workflow runtime runId, brief path) for a run, from snapshots, then the workflows folder."""
+def _find_script(name: str, run_id: str) -> tuple[str | None, str | None, Path | None, str | None]:
+    """(scriptPath, workflow runtime runId, brief path, assistant) for a run, from snapshots, _run.json, or workflows."""
     snaps = sorted(brief.briefs_dir().glob("*/*.snap.json"), key=lambda p: p.stat().st_mtime, reverse=True)
     for p in snaps:
         try:
@@ -142,21 +150,59 @@ def _find_script(name: str, run_id: str) -> tuple[str | None, str | None, Path |
         for r in reversed(snap.get("runs") or []):
             if r.get("workflow") == name and r.get("runId") == run_id:
                 latest = p.parent / "latest.md"
-                return r.get("scriptPath"), r.get("wfRunId"), latest if latest.is_file() else None
+                asst = r.get("assistant") or ("agy" if str(r.get("scriptPath") or "").endswith(".py") else "claude")
+                return r.get("scriptPath"), r.get("wfRunId"), (latest if latest.is_file() else None), asst
+
+    run_meta_file = run_root() / name / run_id / "_run.json"
+    meta_asst: str | None = None
+    if run_meta_file.is_file():
+        try:
+            meta_asst = json.loads(run_meta_file.read_text(encoding="utf-8")).get("assistant")
+        except (OSError, ValueError):
+            meta_asst = None
+
     marker = f"const BATON_NAME = '{name}'"
     for js in sorted((claude_dir() / "workflows").glob("*.js")):
         try:
             if marker in js.read_text(encoding="utf-8"):
-                return str(js), None, None
+                return str(js), None, None, "claude"
         except OSError:
             continue
-    return None, None, None
+
+    py_marker = f'BATON_NAME = "{name}"'
+    wf_py_dir = agy.agy_config_dir() / "workflows"
+    if wf_py_dir.is_dir():
+        for py in sorted(list(wf_py_dir.glob("*.py")) + list(wf_py_dir.glob("*/*.py"))):
+            try:
+                if py_marker in py.read_text(encoding="utf-8"):
+                    return str(py), None, None, "agy"
+            except OSError:
+                continue
+
+    return None, None, None, meta_asst
 
 
-def resume_hint(name: str, run_id: str, run_dir: Path) -> str:
-    script, wf_run, brief_path = _find_script(name, run_id)
+def resume_hint(name: str, run_id: str, run_dir: Path, assistant: str = "auto") -> str:
+    script, wf_run, brief_path, detected_asst = _find_script(name, run_id)
     brief_path = brief_path or brief.find_brief(os.getcwd())
     n = len(_checkpoints(run_dir)) if run_dir.is_dir() else 0
+    eff_asst = detected_asst if assistant == "auto" else assistant
+    if eff_asst == "agy" or (script and script.endswith(".py")):
+        sp = json.dumps(script or "<path to the workflow .py script>")
+        out = [
+            f"# {name} {run_id}: {n} checkpoint(s) in {run_dir}",
+            "# New session or another account in Antigravity (finished steps are reused):",
+            f'run_workflow(ScriptPath={sp}, Description={json.dumps("Resume " + name)}, Args={{"runId": {json.dumps(run_id)}}})',
+        ]
+        if wf_run and "/" in wf_run:
+            conv_id = wf_run.split("/")[0]
+            out += [
+                "# Resume previous Antigravity CLI conversation:",
+                f"agy --conversation={conv_id}",
+            ]
+        out.append(f"# Brief: {brief_path}  (baton brief show)" if brief_path else "# Brief: none yet (write one with /baton-handoff)")
+        return "\n".join(out) + "\n"
+
     sp = json.dumps(script or "<path to the workflow script>")
     out = [f"# {name} {run_id}: {n} checkpoint(s) in {run_dir}",
            "# New session or another account (finished steps are reused):",
@@ -172,22 +218,44 @@ def _stamp(p: Path) -> str:
     return _dt.datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
 
 
-def cmd_rules(ns: argparse.Namespace) -> int:
-    block = f"{RULES_START}\n{rules_text().strip()}\n{RULES_END}\n"
-    if not ns.write:
-        print(block, end="")
-        return 0
-    target = claude_dir() / "CLAUDE.md"
+def _write_rules_file(target: Path, block: str, check_24kb: bool = False) -> int:
     old = target.read_text(encoding="utf-8") if target.exists() else ""
-    if RULES_START in old:
+    if RULES_START in old and RULES_END in old:
         i, j = old.index(RULES_START), old.index(RULES_END) + len(RULES_END)
         new = old[:i] + block.rstrip("\n") + old[j:]
     else:
         new = (old.rstrip("\n") + "\n\n" if old else "") + block
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(new, encoding="utf-8")
+    if check_24kb and len(new.encode("utf-8")) >= agy.MAX_RULE_BYTES:
+        print(
+            f"baton: writing rules to {target} would reach {len(new.encode('utf-8'))} bytes "
+            f"(Antigravity truncates rule files at {agy.MAX_RULE_BYTES} bytes); nothing changed",
+            file=sys.stderr,
+        )
+        return 1
+    brief.atomic_write(target, new)
     print(f"resume rules written to {target}")
     return 0
+
+
+def cmd_rules(ns: argparse.Namespace) -> int:
+    assistant = getattr(ns, "assistant", "claude") or "claude"
+    claude_block = f"{RULES_START}\n{rules_text().strip()}\n{RULES_END}\n"
+    agy_block = f"{RULES_START}\n{agy.rules_agy_text().strip()}\n{RULES_END}\n"
+    if not ns.write:
+        if assistant == "agy":
+            print(agy_block, end="")
+        elif assistant == "all":
+            print(claude_block + "\n" + agy_block, end="")
+        else:
+            print(claude_block, end="")
+        return 0
+    rc = 0
+    if assistant in ("claude", "all"):
+        rc = rc or _write_rules_file(claude_dir() / "CLAUDE.md", claude_block)
+    if assistant in ("agy", "all"):
+        target = Path(ns.target) if getattr(ns, "target", None) else (agy.agy_config_dir() / "GEMINI.md")
+        rc = rc or _write_rules_file(target, agy_block, check_24kb=True)
+    return rc
 
 
 def skill_text() -> str:
@@ -196,26 +264,37 @@ def skill_text() -> str:
 
 def cmd_skill(ns: argparse.Namespace) -> int:
     text = skill_text()
+    assistant = getattr(ns, "assistant", "claude") or "claude"
     if not ns.write:
         print(text, end="")
         return 0
-    target = claude_dir() / "skills" / "baton-handoff" / "SKILL.md"
-    brief.atomic_write(target, text)
-    print(f"skill written to {target} (use it as /baton-handoff)")
+    if assistant in ("claude", "all"):
+        target = claude_dir() / "skills" / "baton-handoff" / "SKILL.md"
+        brief.atomic_write(target, text)
+        print(f"skill written to {target} (use it as /baton-handoff)")
+    if assistant in ("agy", "all"):
+        target_agy = agy.agy_config_dir() / "skills" / "baton-handoff" / "SKILL.md"
+        brief.atomic_write(target_agy, text)
+        print(f"skill written to {target_agy} (use it as /baton-handoff)")
     return 0
 
 
-def cmd_kit(_: argparse.Namespace) -> int:
-    print(kit_text().replace("__BATON_RUN_ROOT__", str(run_root())), end="")
+def cmd_kit(ns: argparse.Namespace) -> int:
+    assistant = getattr(ns, "assistant", "claude") or "claude"
+    if assistant == "agy":
+        print(agy.kit_py_text().replace("__BATON_RUN_ROOT__", str(run_root())), end="")
+    else:
+        print(kit_text().replace("__BATON_RUN_ROOT__", str(run_root())), end="")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="baton", description="Keep Claude Code workflows running across account switches.")
+    ap = argparse.ArgumentParser(prog="baton", description="Keep Claude Code and Antigravity (agy) workflows running across account switches.")
     ap.add_argument("--version", action="version", version=f"baton {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    a = sub.add_parser("apply", help="inject or refresh the kit in workflow scripts")
+    a = sub.add_parser("apply", help="inject or refresh the kit in Claude (.js) or Antigravity (.py) workflow scripts")
     a.add_argument("files", nargs="+")
+    a.add_argument("--assistant", choices=["auto", "claude", "agy"], default="auto", help="kit language (default: auto by .js/.py suffix)")
     a.add_argument("--no-backup", action="store_true", help="do not keep a copy of the original")
     a.set_defaults(fn=cmd_apply)
     lint.add_parser(sub)
@@ -224,17 +303,22 @@ def main(argv: list[str] | None = None) -> int:
     r = sub.add_parser("runs", help="list runs and checkpoints")
     r.add_argument("name", nargs="?")
     r.add_argument("id", nargs="?")
-    r.add_argument("--resume-hint", action="store_true", help="print the exact Workflow call that resumes NAME ID")
+    r.add_argument("--assistant", choices=["auto", "claude", "agy"], default="auto", help="format for --resume-hint")
+    r.add_argument("--resume-hint", action="store_true", help="print the exact workflow call that resumes NAME ID")
     r.set_defaults(fn=cmd_runs)
     brief.add_parser(sub)
     s = sub.add_parser("skill", help="print the /baton-handoff skill, or install it with --write")
+    s.add_argument("--assistant", choices=["claude", "agy", "all"], default="claude", help="target assistant (default: claude)")
     s.add_argument("--write", action="store_true")
     s.set_defaults(fn=cmd_skill)
     hooks.add_parser(sub)
-    u = sub.add_parser("rules", help="print the resume rules, or add them to CLAUDE.md with --write")
+    u = sub.add_parser("rules", help="print the resume rules, or add them to CLAUDE.md / GEMINI.md with --write")
+    u.add_argument("--assistant", choices=["claude", "agy", "all"], default="claude", help="target assistant (default: claude)")
+    u.add_argument("--target", help="optional custom rules file path (e.g. ./AGENTS.md or ./GEMINI.md) when --assistant agy")
     u.add_argument("--write", action="store_true")
     u.set_defaults(fn=cmd_rules)
-    k = sub.add_parser("kit", help="print the kit")
+    k = sub.add_parser("kit", help="print the workflow kit (JavaScript for claude, Python for agy)")
+    k.add_argument("--assistant", choices=["claude", "agy"], default="claude")
     k.set_defaults(fn=cmd_kit)
     ns = ap.parse_args(argv)
     return ns.fn(ns)

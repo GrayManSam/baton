@@ -1,2 +1,2 @@
-"""baton: keep Claude Code workflows running across account switches."""
-__version__ = "0.0.3a0"
+"""baton: keep Claude Code and Antigravity (`agy`) workflows running across account switches."""
+__version__ = "0.0.4a0"

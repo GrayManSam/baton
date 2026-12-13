@@ -1,11 +1,14 @@
-"""`baton lint FILE.js... [--json]`: catch durable-workflow anti-patterns before running."""
+"""`baton lint FILE.js|FILE.py... [--json]`: catch durable-workflow anti-patterns before running."""
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 import sys
 from pathlib import Path
+
+from . import agy
 
 START = "// ── baton kit v"
 END = "// ── end baton kit"
@@ -155,8 +158,128 @@ def _split_top_args(arg_str: str) -> list[str]:
     return parts
 
 
+_PY_RUN_ID_READ = re.compile(r"\bargs\s*(?:\.\s*get\s*\(\s*['\"]runId['\"]|\[\s*['\"]runId['\"]\s*\])")
+_PY_SCRATCH_PATH = re.compile(r"/tmp/[^`'\"\s]*scratch|/brain/[^`'\"\s]*/scratch")
+
+
+def _split_py_kit(src: str) -> tuple[bool, str, int]:
+    if agy.PY_START in src and agy.PY_END in src:
+        end_idx = src.index(agy.PY_END)
+        nl = src.find("\n", end_idx)
+        cut = nl + 1 if nl != -1 else len(src)
+        return True, src[cut:], src[:cut].count("\n")
+    return False, src, 0
+
+
+def _ast_contains_json_dumps(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            fn = sub.func
+            if isinstance(fn, ast.Attribute) and fn.attr == "dumps" and isinstance(fn.value, ast.Name) and fn.value.id in ("json", "_baton_json"):
+                return True
+            if isinstance(fn, ast.Name) and fn.id == "dumps":
+                return True
+    return False
+
+
+def lint_py_source(src: str, path: str = "<script.py>") -> list[dict]:
+    """Lint an Antigravity (`agy`) Python `run_workflow` script using AST analysis."""
+    findings: list[dict] = []
+    has_kit, body_raw, offset = _split_py_kit(src)
+
+    def add(rule: str, severity: str, line: int, message: str) -> None:
+        findings.append({"file": path, "line": line, "rule": rule, "severity": severity, "message": message})
+
+    try:
+        full_tree = compile(src, path, "exec", flags=ast.PyCF_ONLY_AST | ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+    except SyntaxError as exc:
+        add("SYNTAX", "error", exc.lineno or 1, f"invalid Python syntax: {exc.msg}")
+        return findings
+
+    if not has_kit and not _PY_RUN_ID_READ.search(src):
+        add("L6", "error", 1, "script does not have the baton kit applied and never reads args['runId'] (run `baton apply FILE.py`)")
+
+    try:
+        body_tree = compile(body_raw, path, "exec", flags=ast.PyCF_ONLY_AST | ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+    except SyntaxError:
+        body_tree = full_tree
+        offset = 0
+
+    assigned_calls: set[int] = set()
+    for node in ast.walk(body_tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            val = node.value
+            if isinstance(val, ast.Await):
+                val = val.value
+            if isinstance(val, ast.Call):
+                assigned_calls.add(id(val))
+
+    branch_ws_lines: list[int] = []
+
+    for node in ast.walk(body_tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        if not isinstance(fn, ast.Name):
+            continue
+        ln = offset + (node.lineno or 1)
+        name = fn.id
+
+        if name == "agent":
+            add("L1", "error", ln, "raw `agent(` call bypasses baton checkpoints and quota retry; use `step(` (or run `baton apply`)")
+        elif name == "parallel":
+            add("L7", "error", ln, "raw `parallel(` bypasses baton barrier wrapping; use `step_parallel(` or `step_all(` (or run `baton apply`)")
+            if node.args and isinstance(node.args[0], (ast.List, ast.Tuple)) and len(node.args[0].elts) > 6:
+                add("L5", "warning", ln, f"wide literal fan-out ({len(node.args[0].elts)} items) without `step_all(..., width=4)`; a quota hit mid-fan-out aborts every in-flight agent")
+        elif name == "pipeline":
+            add("L7", "error", ln, "raw `pipeline(` bypasses baton barrier wrapping; use `step_pipeline(` (or run `baton apply`)")
+        elif name in ("step_parallel", "stepParallel"):
+            if node.args and isinstance(node.args[0], (ast.List, ast.Tuple)) and len(node.args[0].elts) > 6:
+                add("L5", "warning", ln, f"wide literal fan-out ({len(node.args[0].elts)} items) in `{name}`; prefer `step_all(..., width=4)` to bound quota exposure")
+
+        if name in ("step", "agent"):
+            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+            prompt_node = node.args[0] if node.args else kw_map.get("prompt")
+            schema_node = node.args[1] if len(node.args) > 1 else kw_map.get("schema")
+            role_node = kw_map.get("role") or kw_map.get("label")
+            ws_node = kw_map.get("workspace")
+
+            if prompt_node is not None and _ast_contains_json_dumps(prompt_node):
+                add("L2", "warning", ln, "prompt interpolates `json.dumps(...)`; pass file paths and short summaries instead of inlining large payloads")
+
+            if role_node is None:
+                add("L3", "warning", ln, f"`{name}(` call has no `role=` or `label=` argument; workflow UI cards and checkpoint keys are harder to read")
+
+            # Multi-turn handles (`reviewer = step("standing prompt", role=...)`) pass schema on `await reviewer(p, schema)`
+            is_handle_def = id(node) in assigned_calls and not any(
+                isinstance(parent, ast.Await) and parent.value is node for parent in ast.walk(body_tree)
+            )
+            if schema_node is None and not is_handle_def:
+                add("L4", "warning", ln, f"`{name}(` has no `schema=` argument; Antigravity `run_workflow` requires a JSON schema on every awaited agent run")
+
+            if isinstance(ws_node, ast.Constant) and ws_node.value in ("branch", "share"):
+                branch_ws_lines.append(ln)
+
+    for m in _PY_SCRATCH_PATH.finditer(body_raw):
+        ln = offset + body_raw[: m.start()].count("\n") + 1
+        add("L8", "warning", ln, "ephemeral scratch path will not survive a new conversation or reboot; store durable outputs in the workspace or BATON_RUN_ROOT")
+
+    if branch_ws_lines:
+        add(
+            "L9",
+            "info",
+            branch_ws_lines[0],
+            f"uses ephemeral `workspace='branch'|'share'` ({len(branch_ws_lines)} place(s)); Antigravity deletes isolated workspaces when the agent exits — ensure steps push/commit or return patches before `finish`",
+        )
+
+    findings.sort(key=lambda f: (f["line"], f["rule"]))
+    return findings
+
+
 def lint_source(src: str, path: str = "<script>") -> list[dict]:
-    """Lint one workflow source string and return structured findings."""
+    """Lint one workflow source string (.js or .py) and return structured findings."""
+    if path.endswith(".py") or src.lstrip().startswith((agy.PY_START, "#!/usr/bin/env python", "import ", "from ")):
+        return lint_py_source(src, path)
     findings: list[dict] = []
     has_kit, body_raw, offset = _split_kit(src)
     full_clean = _strip_comments(src)
@@ -271,9 +394,9 @@ def cmd_lint(ns: argparse.Namespace) -> int:
 
 
 def add_parser(sub) -> None:
-    p = sub.add_parser("lint", help="check workflow scripts for durable-execution anti-patterns")
-    p.add_argument("files", nargs="+", help="workflow .js files to inspect")
+    p = sub.add_parser("lint", help="check Claude (.js) or Antigravity (.py) workflow scripts for durable-execution anti-patterns")
+    p.add_argument("files", nargs="+", help="workflow .js or .py files to inspect")
     p.add_argument("--json", action="store_true", help="output findings as JSON")
     p.add_argument("--strict", action="store_true", help="exit 1 on warnings as well as errors")
-    p.add_argument("--verbose", action="store_true", help="include informational notes (such as worktree cwd reminders)")
+    p.add_argument("--verbose", action="store_true", help="include informational notes (such as worktree/workspace reminders)")
     p.set_defaults(fn=cmd_lint)
