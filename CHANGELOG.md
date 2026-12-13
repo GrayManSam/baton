@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.8a (2026-12-13)
+
+- **`baton watch`: a live view of every running workflow.** Claude Code's panel shows only the workflows of its own session, so relayed runs were invisible from the chat. `baton watch` reads the files every workflow writes and redraws every 2 s:
+  - each relayed run with its account, a 5-hour usage bar, weekly %, hand-offs and uptime;
+  - phase counts (running, done, failed) and how many checkpoints were reloaded;
+  - each running step with its elapsed time and what its agent is doing right now (its newest tool call and description);
+  - the last finished steps with durations.
+
+  It also shows live workflows of this chat and other sessions, and hides stopped ones (nothing written for 10 min) unless `--all` is given. Stdlib only; `--once` prints one frame.
+
 ## 0.0.7a (2026-12-13)
 
 - **Resuming a long run no longer starts it over (Claude kit v0.0.7a).** The ledger agent had to copy every checkpoint's full result back to the workflow. On a run with 35 large design results it could not, returned an empty or one-entry list, and the run restarted from its first step. The ledger now returns only the index (key, size, time), and each checkpoint is loaded when its step comes up, one file at a time, validated against that step's schema.
