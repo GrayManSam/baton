@@ -132,8 +132,15 @@ def _take_lease(root: Path, n: int, run_id: str) -> bool:
 
 
 def _drop_lease(root: Path, n: int | None) -> None:
-    if n is not None:
-        (root / "leases" / f"{n}.json").unlink(missing_ok=True)
+    """Release account n, only if this relay holds it (never another relay's lease)."""
+    if n is None:
+        return
+    path = root / "leases" / f"{n}.json"
+    try:
+        if json.loads(path.read_text()).get("pid") == os.getpid():
+            path.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
 
 
 # ── the pinned session ──────────────────────────────────────────────────────

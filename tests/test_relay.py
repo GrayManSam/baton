@@ -32,6 +32,10 @@ class Leases(unittest.TestCase):
             self.assertFalse(relay._take_lease(root, 4, "mine"))
             self.assertTrue(relay._take_lease(root, 5, "mine"))
             self.assertTrue(relay._take_lease(root, 5, "mine"), "re-taking our own lease is fine")
+            relay._drop_lease(root, 4)
+            self.assertTrue((root / "leases" / "4.json").exists(), "never drop another relay's lease")
+            relay._drop_lease(root, 5)
+            self.assertFalse((root / "leases" / "5.json").exists())
 
     def test_dead_relay_leases_are_dropped(self):
         with tempfile.TemporaryDirectory() as d:
