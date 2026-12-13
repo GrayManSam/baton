@@ -1,4 +1,4 @@
-// ── baton kit v0.0.5a ─────────────────────────────────────────────────────
+// ── baton kit v0.0.7a ─────────────────────────────────────────────────────
 // Lets a Claude Code workflow survive account switches and session changes.
 // https://github.com/GrayManSam/baton
 //
@@ -13,8 +13,12 @@
 //      written by the agent itself as its last action, so any later session on
 //      any account can rerun the workflow with the same args.runId and skip
 //      finished steps;
-//   2. hardens the ledger read itself (retries once, detects refusals/errors,
-//      and throws rather than poisoning the run with an empty checkpoint map);
+//   2. reads only the index of checkpoints (keys, sizes, times) at the start and
+//      loads one checkpoint when its step comes up, so the read stays small on
+//      long runs; when a step's exact key is missing (an earlier result reloaded
+//      with a tiny difference changes later prompts), it reuses the newest unused
+//      checkpoint with the same step label. The index read retries once and
+//      throws rather than poisoning the run with an empty map;
 //   3. tells interruptions from failures. A null result, a usage limit or an
 //      account refusal says nothing about the step, so it does not use up the
 //      step's one retry: the step restarts, up to BATON_MAX_INTERRUPTIONS times,
@@ -50,6 +54,7 @@ const BATON_CONTINUE = `
 
 CONTINUE PARTIAL WORK: an earlier attempt at this task may have been cut off by an account switch or usage limit. If your task creates branches, commits or files, look before you start: run git worktree list and git branch for the branch you were told to use (also with a -2 or -3 suffix), and check that worktree's git status for uncommitted files. If you find unfinished work for this same task, review it, continue from it and commit early; do not start over. Report the branch and worktree you actually used. Never take over work that belongs to a different task.`
 let BATON_LEDGER = null // a promise, so steps started together share one ledger read
+const BATON_USED = new Set() // checkpoints already handed to a step in this run
 const BATON_SEEN = new Map()
 
 function batonHash(s) {
@@ -86,12 +91,14 @@ function batonLedger() {
 }
 
 async function batonReadLedger() {
+  // key -> {size, mtime}. Values are not read here: a long run's results can be
+  // hundreds of kilobytes, more than an agent can copy back exactly.
   const ledger = new Map()
   if (!RUN_DIR) return ledger
   // The runtime has no clock or file access, so the reader also records _run.json
   // (once) with the start time taken by python.
   const argsHash = batonHash(JSON.stringify(args || null))
-  const prompt = `Read the checkpoint ledger of a workflow run. Do not change anything else.
+  const prompt = `Read the checkpoint index of a workflow run. Do not change anything else.
 Run exactly: python3 -c 'import json,glob,os,sys,datetime; d=sys.argv[1]; os.makedirs(d,exist_ok=True); out=[]
 m=os.path.join(d,"_run.json")
 if not os.path.exists(m):
@@ -103,12 +110,12 @@ for p in sorted(glob.glob(os.path.join(d,"*.json"))):
     try:
         with open(p) as fh: v=json.load(fh)
     except Exception: continue
-    if isinstance(v,dict) and "value" in v: out.append({"key":os.path.basename(p)[:-5],"json":json.dumps(v["value"])})
+    if isinstance(v,dict) and "value" in v: out.append({"key":os.path.basename(p)[:-5],"size":os.path.getsize(p),"mtime":int(os.path.getmtime(p))})
 print(json.dumps(out))' ${batonShellQuote(RUN_DIR)} ${batonShellQuote(BATON_NAME)} ${batonShellQuote(BATON_RUN_ID)} '${argsHash}'
-Return the printed list as entries, copying every key and json string exactly.`
+Return the printed list as entries, copying every key, size and mtime exactly.`
   const opts = {
     label: 'baton:ledger', effort: 'low',
-    schema: { type: 'object', properties: { entries: { type: 'array', items: { type: 'object', properties: { key: { type: 'string' }, json: { type: 'string' } }, required: ['key', 'json'] } } }, required: ['entries'] },
+    schema: { type: 'object', properties: { entries: { type: 'array', items: { type: 'object', properties: { key: { type: 'string' }, size: { type: 'number' }, mtime: { type: 'number' } }, required: ['key'] } } }, required: ['entries'] },
   }
   let r = null, lastErr = null
   for (let attempt = 1; attempt <= 2; attempt++) {
@@ -129,10 +136,50 @@ Return the printed list as entries, copying every key and json string exactly.`
   }
   if (!r) throw batonResumeError('baton:ledger', `could not read checkpoints (${lastErr || 'failed twice'})`)
   for (const e of r.entries) {
-    try { ledger.set(e.key, JSON.parse(e.json)) } catch (_) { /* unreadable checkpoint: that step reruns */ }
+    if (e && typeof e.key === 'string') ledger.set(e.key, { size: Number(e.size) || 0, mtime: Number(e.mtime) || 0 })
   }
   log(`baton: run ${BATON_RUN_ID}, ${ledger.size} checkpoint(s) in ${RUN_DIR}`)
   return ledger
+}
+
+// Which checkpoint answers this step: its exact key, or else the newest unused
+// checkpoint written for the same label (the prompt drifted, usually because an
+// earlier result was reloaded with a tiny difference). Null when none.
+function batonFindCheckpoint(ledger, key, label) {
+  if (ledger.has(key) && !BATON_USED.has(key)) return { key, how: 'exact' }
+  if (args && args.batonStrictKeys) return null
+  const slug = batonSlug(label)
+  const rx = new RegExp(`^${slug.replace(/[-]/g, '\\-')}-[0-9a-f]{16}(-\\d+)?$`)
+  let best = null
+  for (const [k, meta] of ledger) {
+    if (BATON_USED.has(k) || !rx.test(k)) continue
+    if (!best || meta.mtime > best.mtime) best = { key: k, mtime: meta.mtime }
+  }
+  return best ? { key: best.key, how: 'label' } : null
+}
+
+// Load one checkpoint's value. Returns undefined when it cannot be loaded, and
+// the step then runs normally.
+async function batonLoadCheckpoint(ckKey, name, schema) {
+  const file = `${RUN_DIR}/${ckKey}.json`
+  const prompt = `Load one saved workflow result. Do not change anything.
+Run exactly: python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["value"]))' ${batonShellQuote(file)}
+Return what it printed as value, exactly: every field and every character, with nothing added, dropped or summarised.`
+  const opts = {
+    label: `baton:load:${name}`.slice(0, 80), effort: 'low',
+    schema: { type: 'object', properties: { value: schema || { type: 'string' } }, required: ['value'] },
+  }
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const r = await agent(prompt, opts)
+      if (r && typeof r === 'object' && 'value' in r) return r.value
+    } catch (e) {
+      const msg = (e && e.message) ? e.message : String(e)
+      if (BATON_SETUP_ERR.test(msg)) break
+    }
+    log(`baton: loading the checkpoint of ${name} failed (attempt ${attempt}/3)`)
+  }
+  return undefined
 }
 
 async function step(prompt, opts) {
@@ -144,9 +191,15 @@ async function step(prompt, opts) {
   BATON_SEEN.set(base, n)
   const key = n === 1 ? base : `${base}-${n}`
   const name = opts.label || key
-  if (ledger.has(key)) {
-    log(`baton: ${name} finished in an earlier session, reusing its checkpoint`)
-    return ledger.get(key)
+  const found = RUN_DIR ? batonFindCheckpoint(ledger, key, opts.label || key) : null
+  if (found) {
+    BATON_USED.add(found.key)
+    const value = await batonLoadCheckpoint(found.key, name, opts.schema)
+    if (value !== undefined) {
+      log(`baton: ${name} finished in an earlier session, reusing its checkpoint${found.how === 'label' ? ` (${found.key}, matched by label)` : ''}`)
+      return value
+    }
+    log(`baton: ${name} has a checkpoint that could not be loaded; running the step again`)
   }
   const full = RUN_DIR ? `${prompt}
 

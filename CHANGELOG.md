@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.0.7a (2026-12-13)
+
+- **Resuming a long run no longer starts it over (Claude kit v0.0.7a).** The ledger agent had to copy every checkpoint's full result back to the workflow. On a run with 35 large design results it could not, returned an empty or one-entry list, and the run restarted from its first step. The ledger now returns only the index (key, size, time), and each checkpoint is loaded when its step comes up, one file at a time, validated against that step's schema.
+- **Label matching on resume.** If a reloaded result differs by even one character, every later prompt changes and so would every later key. When a step's exact key has no checkpoint, the kit now reuses the newest unused checkpoint written under the same step label. `args.batonStrictKeys: true` turns this off.
+
 ## 0.0.6a (2026-12-13)
 
 - **`baton relay`: long workflows that account switches cannot pause.** Every Claude Code session shares the global login, and when an account switcher changes it, Claude Code pauses the session's workflows until the user sends a message. `baton relay start --script FILE.js --run-id ID` runs the workflow in a headless session pinned to one account (`cswap run N --require-session`, which gives it its own `CLAUDE_CONFIG_DIR` and login), so global switches never reach it. When the pinned account nears its 5-hour or weekly limit (default 90 % / 95 %), or the session ends without finishing, the relay stops that session and starts the same workflow, with the same `args.runId`, on the enabled account with the most headroom. The kit's checkpoints make each hand-off a resume. Disabled accounts, the global account and accounts leased by other relays are never used. `baton relay status` lists relays. Several relays on different accounts run in parallel, so throughput grows with the number of accounts.

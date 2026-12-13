@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "baton-workflows"
-version = "0.0.6a3"
+version = "0.0.7a0"
 description = "Keep Claude Code and Antigravity (agy) workflows running across account switches and quota limits: checkpoints, resume, briefs, hooks, and rules."
 readme = "README.md"
 license = "MIT"

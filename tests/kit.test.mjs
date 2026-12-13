@@ -28,10 +28,26 @@ const BODY = `const a = await step('do A', {label: 'build:a'})
   const c = await step('do A', {label: 'build:a'})
   return {a, b, c, RUN_DIR}`
 
+// Checkpoints as {key, json}: the ledger agent returns the index, a load agent returns one value.
+function fakeStore(entries) {
+  const index = entries.map((e, i) => ({ key: e.key, size: e.json.length, mtime: 1000 + i }))
+  return (prompt, opts) => {
+    if (opts.label === 'baton:ledger') return { entries: index }
+    if (opts.label.startsWith('baton:load:')) {
+      const e = entries.find((x) => prompt.includes(`/${x.key}.json`))
+      try { return { value: JSON.parse(e.json) } } catch (_) { return null }
+    }
+    return undefined
+  }
+}
+
 function fakeAgent(entries, calls, reply = (o) => `R(${o.label})`) {
+  const store = fakeStore(entries)
   return async (prompt, opts) => {
+    const hit = store(prompt, opts)
+    if (hit !== undefined) { calls.push(opts.label === 'baton:ledger' ? 'baton:ledger' : 'load'); return hit }
     calls.push(opts.label + (prompt.includes('CHECKPOINT') ? '+ck' : ''))
-    return opts.label === 'baton:ledger' ? { entries } : reply(opts, prompt)
+    return reply(opts, prompt)
   }
 }
 
@@ -48,7 +64,7 @@ test('a resumed run skips steps that have a checkpoint', async () => {
   const out = await run(BODY, { runId: 'r' }, fakeAgent([{ key, json: '"CACHED"' }], calls))
   assert.equal(out.a, 'CACHED')
   assert.equal(out.c, 'R(build:a)', 'the second identical call has its own key')
-  assert.deepEqual(calls, ['baton:ledger', 'build:b+ck', 'build:a+ck'])
+  assert.deepEqual(calls, ['baton:ledger', 'load', 'build:b+ck', 'build:a+ck'])
 })
 
 test('no runId: no ledger, no checkpoint instruction', async () => {
@@ -127,8 +143,9 @@ test('ledger read retries once on account switch / null, and throws instead of p
   const out = await run(BODY, { runId: 'r-retry' }, async (p, o) => {
     if (o.label === 'baton:ledger') {
       ledgerTries++
-      return ledgerTries === 1 ? null : { entries: [{ key, json: '"SAVED"' }] }
+      return ledgerTries === 1 ? null : { entries: [{ key, size: 7, mtime: 1 }] }
     }
+    if (o.label.startsWith('baton:load:')) return { value: 'SAVED' }
     return `R(${o.label})`
   })
   assert.equal(ledgerTries, 2)
@@ -145,8 +162,9 @@ test('ledger read retries once on account switch / null, and throws instead of p
   const recovered = await run(body, { runId: 'r-unpoison' }, async (p, o) => {
     if (o.label === 'baton:ledger') {
       if (failMode) return null
-      return { entries: [{ key, json: '"RECOVERED"' }] }
+      return { entries: [{ key, size: 11, mtime: 1 }] }
     }
+    if (o.label.startsWith('baton:load:')) return { value: 'RECOVERED' }
     return 'LIVE'
   }, (m) => { if (m.includes('attempt 2/2')) failMode = false })
   assert.match(recovered.firstErr, /baton:ledger.*could not read checkpoints/)
@@ -254,7 +272,9 @@ test('ledger reader command parses a real directory and ignores _*.json metadata
   fs.writeFileSync(path.join(dir, 'c.json'), '{"no":"value"}')
   fs.writeFileSync(path.join(dir, '_extra.json'), '{"value":"must-ignore-metadata"}')
   const out = JSON.parse(execFileSync('python3', ['-c', ledgerCmd(), dir, 'demo', 'r1', 'abc'], { encoding: 'utf8' }))
-  assert.deepEqual(out, [{ key: 'a', json: '{"ok": 1}' }])
+  assert.deepEqual(out.map((e) => e.key), ['a'])
+  assert.equal(out[0].size, 18)
+  assert.ok(!('json' in out[0]), 'the index never carries values')
 })
 
 test('the ledger command passes the run facts as quoted shell arguments (even with apostrophes in runDir)', async () => {
@@ -309,8 +329,10 @@ test('maxResultChars is honoured and never reaches agent()', async () => {
 })
 
 function countingAgent(stats, entries = []) {
+  const store = fakeStore(entries)
   return async (prompt, o) => {
-    if (o.label === 'baton:ledger') { await new Promise((r) => setTimeout(r, 5)); return { entries } }
+    if (o.label === 'baton:ledger') { await new Promise((r) => setTimeout(r, 5)); return store(prompt, o) }
+    if (o.label.startsWith('baton:load:')) return store(prompt, o)
     stats.live++; stats.max = Math.max(stats.max, stats.live); stats.calls.push(o.label)
     await new Promise((r) => setTimeout(r, 2 + (Number(o.label.slice(1)) % 3) * 3))
     stats.live--
@@ -348,4 +370,39 @@ test('stepAll stops starting new steps after a failure and rethrows it', async (
 test('the failure message names the resume hint and the brief', async () => {
   await assert.rejects(run(`return await step('x', {label: 'l'})`, { runId: 'r9' }, fakeAgent([], [], () => null)),
     /baton runs demo r9 --resume-hint.*baton brief show/s)
+})
+
+test('a long run reloads every checkpoint one at a time, and the index carries no values', async () => {
+  const big = 'x'.repeat(50000)
+  const keys = await run(`return [0, 1, 2].map((i) => 's' + i + '-' + batonHash('task ' + i + JSON.stringify(null)))`, {}, null)
+  const seen = []
+  const agent = fakeStore(keys.map((key) => ({ key, json: JSON.stringify(big) })))
+  const out = await run(`return await stepAll([0, 1, 2].map((i) => () => step('task ' + i, {label: 's' + i})), {width: 1})`, { runId: 'r' },
+    async (p, o) => { seen.push(o.label); const hit = agent(p, o); if (o.label === 'baton:ledger') assert.ok(JSON.stringify(hit).length < 400); return hit === undefined ? 'LIVE' : hit })
+  assert.deepEqual(out.map((v) => v.length), [50000, 50000, 50000])
+  assert.deepEqual(seen, ['baton:ledger', 'baton:load:s0', 'baton:load:s1', 'baton:load:s2'])
+})
+
+test('when a reloaded result changes later prompts, the step reuses the checkpoint with its label', async () => {
+  const oldKey = 'build-b-0123456789abcdef'
+  const calls = []
+  const out = await run(BODY, { runId: 'r' }, fakeAgent([{ key: oldKey, json: '"OLD-B"' }], calls))
+  assert.equal(out.b, 'OLD-B', 'build:b had a different prompt hash but the same label')
+  assert.deepEqual(calls, ['baton:ledger', 'build:a+ck', 'load', 'build:a+ck'])
+})
+
+test('batonStrictKeys turns label matching off', async () => {
+  const calls = []
+  const out = await run(BODY, { runId: 'r', batonStrictKeys: true }, fakeAgent([{ key: 'build-b-0123456789abcdef', json: '"OLD-B"' }], calls))
+  assert.equal(out.b, 'R(build:b)')
+})
+
+test('a checkpoint that cannot be loaded makes the step run again', async () => {
+  const key = await run(`return 'build-a-' + batonHash('do A' + JSON.stringify(null))`, {}, null)
+  const out = await run(`return await step('do A', {label: 'build:a'})`, { runId: 'r' }, async (p, o) => {
+    if (o.label === 'baton:ledger') return { entries: [{ key, size: 5, mtime: 1 }] }
+    if (o.label.startsWith('baton:load:')) return null
+    return 'LIVE'
+  })
+  assert.equal(out, 'LIVE')
 })
