@@ -284,6 +284,26 @@ def inspect_git_worktrees(cwd: str, active_wf_ids: set[str] | None = None) -> di
     }
 
 
+def _account_dialog(settings_path: Path) -> str:
+    """'off' when Claude Code continues sessions through a login change without asking, else 'on' (the default)."""
+    try:
+        env = json.loads(settings_path.read_text(encoding="utf-8")).get("env") or {}
+    except (OSError, ValueError, AttributeError):
+        env = {}
+    flag = str(env.get("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG") or os.environ.get("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG") or "")
+    return "off" if flag.lower() in ("1", "true", "yes") else "on"
+
+
+def _cswap_version() -> str | None:
+    """`cswap --version` ("1.6.0"), or None without cswap. `baton relay` needs `cswap run --require-session`."""
+    try:
+        out = subprocess.run(["cswap", "--version"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"(\d+\.\d+\.\d+)", out)
+    return m.group(1) if m else None
+
+
 def check_installation() -> dict:
     """Check whether baton rules, hooks, skill, and saved workflows are installed and up to date."""
     cdir = claude_dir()
@@ -329,6 +349,8 @@ def check_installation() -> dict:
 
     return {
         "claude_dir": str(cdir),
+        "account_dialog": _account_dialog(settings_path),
+        "cswap": _cswap_version(),
         "rules_installed": has_rules,
         "skill_installed": has_skill,
         "hooks_installed": sorted(set(hooks_installed)),
@@ -612,6 +634,8 @@ def cmd_doctor(ns: argparse.Namespace) -> int:
     print(f"baton doctor — cwd: {cwd}")
     print(f"  rules in CLAUDE.md: {'yes' if install['rules_installed'] else 'NO  (run `baton rules --write`)'}")
     print(f"  handoff skill:      {'yes' if install['skill_installed'] else 'NO  (run `baton skill --write`)'}")
+    print(f"  cswap:              {install['cswap'] or 'not found (baton relay needs it)'}")
+    print("  switch confirmation: " + ("off (sessions continue through a login change)" if install["account_dialog"] == "off" else "on (a login change pauses open sessions until you send a message)"))
     if not install["hooks_missing"]:
         print("  hooks in settings:  yes (SessionStart, Stop, PreCompact, PostCompact)")
     else:

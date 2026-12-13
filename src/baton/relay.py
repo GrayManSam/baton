@@ -65,6 +65,16 @@ def read_accounts(cswap: str = "cswap") -> list[dict]:
     return data if isinstance(data, list) else data.get("accounts", [])
 
 
+def usable(acct: dict) -> bool:
+    """Does the account carry a usage reading the relay can decide on?
+
+    cswap 1.6 sends `usage: null` with a `usageStatus` such as `token_expired` or `unavailable` when it cannot measure
+    an account. Read as 0 %, such an account would look like the one with the most headroom, and a session started on
+    an expired login fails at once. Older cswap versions send no `usageStatus`: a present reading counts.
+    """
+    return acct.get("usage") is not None and acct.get("usageStatus", "ok") == "ok"
+
+
 def _pct(acct: dict, window: str) -> float:
     try:
         return float(((acct.get("usage") or {}).get(window) or {}).get("pct") or 0.0)
@@ -101,6 +111,8 @@ def pick_account(accounts: list[dict], held: dict[int, str], start_below: float,
         if a.get("disabled") or a.get("active") or n in held:
             continue
         if allow is not None and n not in allow:
+            continue
+        if not usable(a):
             continue
         if _pct(a, "fiveHour") >= start_below or _pct(a, "sevenDay") >= weekly_max:
             continue
@@ -386,7 +398,15 @@ def relay(script: str, args: dict, cwd: Path, handoff: float, weekly_max: float,
         for hop in range(1, max_hops + 1):
             acct = None
             while acct is None:
-                acct = pick_account(read_accounts(cswap), leases(root), start_below, weekly_max, allow)
+                try:
+                    accounts = read_accounts(cswap)
+                except (OSError, ValueError, subprocess.SubprocessError) as e:
+                    # cswap can be missing for a moment (reinstalled, upgraded) or print something that is not JSON.
+                    # Waiting costs nothing; dying here would stop the run until someone restarts it.
+                    save(state=f"waiting: cswap list failed ({type(e).__name__}); retrying")
+                    time.sleep(max(poll, 60))
+                    continue
+                acct = pick_account(accounts, leases(root), start_below, weekly_max, allow)
                 if acct is not None and not _take_lease(root, int(acct["number"]), run_id):
                     acct = None  # another relay claimed it a moment ago: pick again
                     continue
@@ -421,6 +441,8 @@ def relay(script: str, args: dict, cwd: Path, handoff: float, weekly_max: float,
                     reason = f"session reached its {max_session:.0f}s limit"
                 elif a is None or a.get("disabled"):
                     reason = "account disabled or removed"
+                elif not usable(a):
+                    continue  # no reading right now (cswap could not measure it): keep the session, look again
                 elif _pct(a, "fiveHour") >= handoff:
                     reason = f"5-hour window at {_pct(a, 'fiveHour'):.0f}%"
                 elif _pct(a, "sevenDay") >= weekly_max:

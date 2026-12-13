@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -146,3 +147,39 @@ class SessionSetup(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Cswap16(unittest.TestCase):
+    """cswap 1.6: `usage: null` plus a `usageStatus` when an account cannot be measured."""
+
+    def test_unmeasured_accounts_are_never_picked(self):
+        expired = {"number": 2, "usage": None, "usageStatus": "token_expired"}
+        unavailable = {"number": 3, "usage": None, "usageStatus": "unavailable"}
+        busy = acct(4, five=60.0)
+        self.assertEqual(relay.pick_account([expired, unavailable, busy], {}, 75, 95)["number"], 4)
+        self.assertIsNone(relay.pick_account([expired, unavailable], {}, 75, 95))
+
+    def test_older_cswap_without_a_status_still_counts(self):
+        a = acct(5, five=10.0)
+        a.pop("usageStatus", None)
+        self.assertTrue(relay.usable(a))
+        self.assertFalse(relay.usable({"number": 6}))
+
+    def test_a_failing_cswap_list_is_waited_out(self):
+        calls = {"n": 0}
+
+        def flaky(cswap):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise FileNotFoundError("cswap")
+            raise KeyboardInterrupt  # stop the test once the relay has looked again
+
+        sleeps = []
+        with tempfile.TemporaryDirectory() as d, \
+                unittest.mock.patch.object(relay, "read_accounts", flaky), \
+                unittest.mock.patch.object(relay.time, "sleep", sleeps.append):
+            with self.assertRaises(KeyboardInterrupt):
+                relay.relay("/w.js", {"runId": "t9"}, Path(d), 90, 95, 75, 0.2, 2, "cswap", None, root=Path(d) / "r")
+            state = json.loads((Path(d) / "r" / "t9" / "status.json").read_text())["state"]
+        self.assertEqual(calls["n"], 2)
+        self.assertIn("cswap list failed", state)

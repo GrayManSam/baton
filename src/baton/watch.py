@@ -250,7 +250,9 @@ def render(now: float, runs: list[dict], journals: list[dict], accounts: list[di
         colour = "green" if state == "done" else ("cyan" if r["alive"] else "red")
         out.append(f" {p('▶' if r['alive'] else '■', colour)} {p(r['runId'], 'bold')}  {p(_cut(state, max(12, width - len(r['runId']) - 6)), colour)}")
         line = "   "
-        if r.get("account"):
+        if r.get("account") and a and not _relay.usable(a):
+            line += f"account #{r['account']}   " + p(f"usage unknown ({a.get('usageStatus') or 'no reading'})", "yellow") + "   "
+        elif r.get("account"):
             line += f"account #{r['account']}   5h {_bar(pct(a, 'fiveHour'), 10, p)}   week {pct(a, 'sevenDay'):.0f}%   "
         line += p(f"hand-offs {max(0, len(r.get('hops', [])) - 1)}   up {_dur(now - (_ts(r.get('startedAt')) or now))}", "dim")
         out.append(line)

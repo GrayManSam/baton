@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **cswap 1.6 support.** `baton relay` never starts a run on an account cswap cannot measure (`usage: null` with a `usageStatus` such as `token_expired`): read as 0 %, it looked like the account with the most headroom. A running session is not handed off while its reading is missing. If `cswap list` fails for a moment (cswap reinstalled or upgraded), a waiting relay retries instead of exiting. `baton watch` marks an unmeasured account.
+- **Switch confirmation.** The resume rules say Claude Code's switch confirmation is the default, and that the owner can turn it off with cswap's `claude.disableAccountDialog`; never by any other means. `baton doctor` shows the cswap version and whether the confirmation is on.
 - **Relayed workflows are no longer stopped after 10 minutes.** Claude Code stops background work 10 minutes after a headless session's last turn, so a relayed step longer than that never finished and every hand-off started it again. Relay sessions now run with `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0`.
 - **Hand-offs no longer spend tokens on finished work.** The relay embeds the run's checkpoints (compressed) in the copy of the script it launches, so the kit reloads them without agents, byte for byte. Before, agents copied every result back at each hand-off. Results that would push the script past the Workflow tool's size limit are still loaded by an agent.
 
