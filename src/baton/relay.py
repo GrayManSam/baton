@@ -106,8 +106,29 @@ def pick_account(accounts: list[dict], held: dict[int, str], start_below: float,
     return ok[0] if ok else None
 
 
-def _take_lease(root: Path, n: int, run_id: str) -> None:
-    _write_json(root / "leases" / f"{n}.json", {"pid": os.getpid(), "runId": run_id, "since": _now()})
+def _take_lease(root: Path, n: int, run_id: str) -> bool:
+    """Claim account n atomically. False when a live relay already holds it (two relays started together)."""
+    path = root / "leases" / f"{n}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = json.dumps({"pid": os.getpid(), "runId": run_id, "since": _now()}).encode()
+    for _ in range(2):
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            try:
+                held = json.loads(path.read_text())
+            except (OSError, ValueError):
+                held = {}
+            if held.get("pid") == os.getpid():
+                return True
+            if _pid_alive(int(held.get("pid", 0))):
+                return False
+            path.unlink(missing_ok=True)  # a dead relay's lease
+            continue
+        with os.fdopen(fd, "wb") as f:
+            f.write(body)
+        return True
+    return False
 
 
 def _drop_lease(root: Path, n: int | None) -> None:
@@ -199,11 +220,13 @@ def relay(script: str, args: dict, cwd: Path, handoff: float, weekly_max: float,
             acct = None
             while acct is None:
                 acct = pick_account(read_accounts(cswap), leases(root), start_below, weekly_max, allow)
+                if acct is not None and not _take_lease(root, int(acct["number"]), run_id):
+                    acct = None  # another relay claimed it a moment ago: pick again
+                    continue
                 if acct is None:
                     save(state="waiting for an account with headroom")
                     time.sleep(max(poll, 60))
             current = int(acct["number"])
-            _take_lease(root, current, run_id)
             offset = log_path.stat().st_size if log_path.exists() else 0
             proc = _launch(current, session_prompt(script, args, result_path), cwd, log_path, cswap, Path(script).parent)
             status["hops"].append({"hop": hop, "account": current, "email": acct.get("email"), "at": _now()})

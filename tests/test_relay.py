@@ -24,6 +24,15 @@ class PickAccount(unittest.TestCase):
 
 
 class Leases(unittest.TestCase):
+    def test_a_live_lease_cannot_be_taken_twice(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "leases").mkdir()
+            (root / "leases" / "4.json").write_text(json.dumps({"pid": os.getppid(), "runId": "other"}))
+            self.assertFalse(relay._take_lease(root, 4, "mine"))
+            self.assertTrue(relay._take_lease(root, 5, "mine"))
+            self.assertTrue(relay._take_lease(root, 5, "mine"), "re-taking our own lease is fine")
+
     def test_dead_relay_leases_are_dropped(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
