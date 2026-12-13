@@ -1,4 +1,4 @@
-// ── baton kit v0.0.3a ─────────────────────────────────────────────────────
+// ── baton kit v0.0.5a ─────────────────────────────────────────────────────
 // Lets a Claude Code workflow survive account switches and session changes.
 // https://github.com/GrayManSam/baton
 //
@@ -15,9 +15,13 @@
 //      finished steps;
 //   2. hardens the ledger read itself (retries once, detects refusals/errors,
 //      and throws rather than poisoning the run with an empty checkpoint map);
-//   3. treats null results, limit/refusal notices, and thrown setup errors
-//      (such as git worktree collisions or non-repo cwd) as failures, retries
-//      transient failures once, and fails fast on deterministic setup errors;
+//   3. tells interruptions from failures. A null result, a usage limit or an
+//      account refusal says nothing about the step, so it does not use up the
+//      step's one retry: the step restarts, up to BATON_MAX_INTERRUPTIONS times,
+//      and its agent is told to continue any partial work. (After a login change
+//      Claude Code holds new agents until the user sends a message; the kit waits
+//      for that and never works around it.) Other errors retry once, and setup
+//      errors (worktree collisions, non-repo cwd) fail fast;
 //   4. provides stepParallel() and stepPipeline() (routed by `baton apply` from
 //      parallel() and pipeline()) so step failures abort the run cleanly instead
 //      of being swallowed into null and corrupting downstream QA/integration;
@@ -40,6 +44,11 @@ const BATON_REFUSAL = /hit your (5-hour|weekly|usage|[a-z0-9 -]*) limit|belongs 
 // Setup errors thrown by the host runtime before an agent runs (cwd not a repo, worktree collision, bad schema).
 const BATON_SETUP_ERR = /not a git repository|failed to resolve base branch|worktree.*already (exists|checked out|registered)|already checked out at|unsatisfiable|invalid schema/i
 const BATON_MAX_RESULT = 8000
+const BATON_MAX_FAILURES = 2 // real errors per step: the first try and one retry
+const BATON_MAX_INTERRUPTIONS = 5 // account switches, limits and lost agents per step; bounded so a dead login cannot loop
+const BATON_CONTINUE = `
+
+CONTINUE PARTIAL WORK: an earlier attempt at this task may have been cut off by an account switch or usage limit. If your task creates branches, commits or files, look before you start: run git worktree list and git branch for the branch you were told to use (also with a -2 or -3 suffix), and check that worktree's git status for uncommitted files. If you find unfinished work for this same task, review it, continue from it and commit early; do not start over. Report the branch and worktree you actually used. Never take over work that belongs to a different task.`
 let BATON_LEDGER = null // a promise, so steps started together share one ledger read
 const BATON_SEEN = new Map()
 
@@ -142,28 +151,42 @@ async function step(prompt, opts) {
   const full = RUN_DIR ? `${prompt}
 
 CHECKPOINT (required, last action before you return): write your final result to ${RUN_DIR}/${key}.json as a JSON object {"value": <result>}, where <result> is exactly what you return (the structured object, or your final text as a JSON string). Write it to ${RUN_DIR}/${key}.json.tmp first, then mv it into place. Create the directory if needed.` : prompt
-  let lastReason = 'failed twice'
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    let r
+  let failures = 0, interruptions = 0, lastReason = ''
+  while (failures < BATON_MAX_FAILURES && interruptions < BATON_MAX_INTERRUPTIONS) {
+    // A resumed run, or any restart, may find half-finished work. The first try of
+    // a fresh run keeps its prompt unchanged, so resumeFromRunId can still reuse it.
+    const restart = failures + interruptions > 0 || ledger.size > 0
+    let r = null, why = 'returned nothing'
     try {
-      r = await agent(full, agentOpts)
+      r = await agent(restart ? full + BATON_CONTINUE : full, agentOpts)
     } catch (e) {
       const msg = (e && e.message) ? e.message : String(e)
-      log(`baton: ${name} threw an error (attempt ${attempt}/2): ${msg}`)
       if (BATON_SETUP_ERR.test(msg)) {
+        log(`baton: ${name} threw a setup error: ${msg}`)
         throw batonResumeError(name, `failed on setup (${msg})`)
       }
-      lastReason = `failed twice (last error: ${msg})`
-      continue
+      if (!BATON_REFUSAL.test(msg)) {
+        failures++
+        log(`baton: ${name} threw an error (failure ${failures}/${BATON_MAX_FAILURES}): ${msg}`)
+        lastReason = `failed twice (last error: ${msg})`
+        continue
+      }
+      r = null
+      why = msg
     }
-    const refused = typeof r === 'string' && BATON_REFUSAL.test(r.slice(0, 400))
-    if (r !== null && r !== undefined && !refused) {
+    if (typeof r === 'string' && BATON_REFUSAL.test(r.slice(0, 400))) {
+      why = r.slice(0, 200)
+      r = null
+    }
+    if (r !== null && r !== undefined) {
       const max = maxResultChars === undefined ? BATON_MAX_RESULT : maxResultChars
       const size = (typeof r === 'string' ? r : JSON.stringify(r) || '').length
       if (max && size > max) log(`baton: warning: ${name} returned ${size} characters (over ${max}); return file paths and short summaries instead of payloads`)
       return r
     }
-    log(`baton: ${name} returned nothing or a limit notice (attempt ${attempt}/2); an account switch or usage limit is the usual cause`)
+    interruptions++
+    log(`baton: ${name} was interrupted (${interruptions}/${BATON_MAX_INTERRUPTIONS}: ${why}); an account switch or usage limit is the usual cause. If the workflow is paused, send any message to continue`)
+    lastReason = `was interrupted ${interruptions} times (last: ${why})`
   }
   throw batonResumeError(name, lastReason)
 }

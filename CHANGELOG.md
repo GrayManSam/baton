@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.0.5a (2026-12-13)
+
+- **Account switches no longer use up a step's retry (Claude kit v0.0.5a).** A usage limit, a "belongs to another account" refusal or a lost agent counted as one of a step's two tries, so a second switch stopped the whole run. These interruptions now have their own limit of 5 per step; real errors still stop after one retry. Claude Code still holds new agents until the user sends a message after a login change, and the kit does not work around that.
+- **Restarted steps continue partial work.** A restarted step, and any step in a run resumed from checkpoints, is told to look for the branch, worktree and uncommitted files of the earlier attempt before starting.
+
 ## 0.0.4a (2026-12-12)
 
 - **Antigravity (`agy`) Python workflow kit (`src/baton/data/kit.py`, `baton kit --assistant agy`).** Adds full `run_workflow` checkpointing (`step`, `step_all`/`stepAll`, `step_parallel`/`stepParallel`, `step_pipeline`/`stepPipeline`) supporting both single-turn (`await step(prompt, schema, role=...)`) and multi-turn stateful agents (`a = step(...); await a(prompt, schema)`). Writes checkpoints directly in Python to the shared `<runRoot>/<workflow>/<runId>/<key>.json` format with zero extra ledger-agent token cost, records `assistant: "agy"` in `_run.json`, retries transient HTTP 429 / `RESOURCE_EXHAUSTED` / limit notices once, and fails fast on missing schemas or invalid workspace setup errors.

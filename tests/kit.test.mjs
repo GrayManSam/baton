@@ -58,10 +58,50 @@ test('no runId: no ledger, no checkpoint instruction', async () => {
   assert.deepEqual(calls, ['build:a', 'build:b', 'build:a'])
 })
 
-test('null results retry once, then stop with resume instructions', async () => {
+test('a step that keeps coming back empty stops after the interruption limit, with resume instructions', async () => {
   const calls = []
-  await assert.rejects(run(BODY, { runId: 'x' }, fakeAgent([], calls, () => null)), /failed twice.*runId "x"/s)
-  assert.deepEqual(calls, ['baton:ledger', 'build:a+ck', 'build:a+ck'])
+  await assert.rejects(run(BODY, { runId: 'x' }, fakeAgent([], calls, () => null)), /was interrupted 5 times.*runId "x"/s)
+  assert.deepEqual(calls, ['baton:ledger', ...Array(5).fill('build:a+ck')])
+})
+
+const ACCOUNT = 'This session belongs to another account, so nothing was sent. Send a message to choose which account to use.'
+
+test('several account switches do not use up the retry kept for real errors', async () => {
+  const replies = [ACCOUNT, null, new Error(ACCOUNT), new Error('socket hang up'), "You've hit your 5-hour limit", 'done']
+  let n = 0
+  const out = await run(`return await step('x', {label: 'l'})`, {}, async () => {
+    const r = replies[n++]
+    if (r instanceof Error) throw r
+    return r
+  })
+  assert.equal(out, 'done')
+  assert.equal(n, 6)
+})
+
+test('real errors still stop after one retry', async () => {
+  let n = 0
+  await assert.rejects(run(`return await step('x', {label: 'l'})`, {}, async () => { n++; throw new Error('socket hang up') }), /failed twice \(last error: socket hang up\)/)
+  assert.equal(n, 2)
+})
+
+test('parallel steps all survive one switch', async () => {
+  const seen = {}
+  const out = await run(`return await stepParallel([0, 1, 2, 3, 4].map((i) => () => step('t' + i, {label: 'p' + i})))`, {},
+    async (_, o) => { seen[o.label] = (seen[o.label] || 0) + 1; return seen[o.label] === 1 ? null : o.label }, () => {}, { parallel: hostSwallowingParallel })
+  assert.deepEqual(out, ['p0', 'p1', 'p2', 'p3', 'p4'])
+})
+
+test('only restarted or resumed steps are told to continue partial work', async () => {
+  const prompts = []
+  const agent = (entries) => async (p, o) => {
+    if (o.label === 'baton:ledger') return { entries }
+    prompts.push(p)
+    return prompts.length === 1 ? null : 'ok'
+  }
+  await run(`return await step('x', {label: 'l'})`, { runId: 'r' }, agent([]))
+  assert.deepEqual(prompts.map((p) => p.includes('CONTINUE PARTIAL WORK')), [false, true])
+  await run(`return await step('y', {label: 'm'})`, { runId: 'r' }, agent([{ key: 'other-1', json: '1' }]))
+  assert.ok(prompts[2].includes('CONTINUE PARTIAL WORK'))
 })
 
 test('the refusal regex matches known notices (including stored_login_refused) and not ordinary text', async () => {
@@ -181,7 +221,7 @@ test('stepPipeline prevents host pipeline() from swallowing stage errors into nu
       if (o.label === 'build:manufacturing') return null // fails twice (account switch)
       return `ok(${o.label})`
     }, () => {}, hostSwallowingPipeline, () => { integrateRan = true }),
-    /step "build:manufacturing" failed twice/,
+    /step "build:manufacturing" was interrupted 5 times/,
   )
   assert.equal(integrateRan, false, 'downstream integration must not run when a pipeline item fails')
 
@@ -301,7 +341,7 @@ test('checkpoints still skip under stepAll, and the ledger is read once', async 
 test('stepAll stops starting new steps after a failure and rethrows it', async () => {
   const started = []
   await assert.rejects(run(`return await stepAll([0,1,2,3,4,5].map((i) => () => step('t' + i, {label: 'k' + i})), {width: 2})`, {},
-    async (_, o) => { started.push(o.label); return o.label === 'k1' ? null : 'ok' }), /step "k1" failed twice/)
+    async (_, o) => { started.push(o.label); if (o.label === 'k1') throw new Error('boom'); return 'ok' }), /step "k1" failed twice/)
   assert.ok(!started.includes('k5'))
 })
 
