@@ -1,6 +1,8 @@
 import json
 import os
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -102,6 +104,44 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual((self.d / "launches").read_text().split(), ["6", "5"])
         hops = json.loads((self.d / "r" / "t2" / "status.json").read_text())["hops"]
         self.assertIn("5-hour window at 95%", hops[0]["ended"])
+
+
+class SessionSetup(unittest.TestCase):
+    def test_background_work_is_not_stopped_after_ten_minutes(self):
+        self.assertEqual(relay._session_env()["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"], "0")
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_embedded_checkpoints_reload_exactly_without_agents(self):
+        from baton.cli import kit_text
+        text = kit_text()
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            run = d / "runs" / "demo" / "r1"
+            run.mkdir(parents=True)
+            big = {"t": "caf\u00e9 \u2713 \U0001f600 " * 3000, "n": [1.5, None, True], "r": os.urandom(3000).hex()}
+            vals = {"a": big, "b": "x", "c": {}}
+            for k, v in vals.items():
+                (run / f"{k}-{'0' * 16}.json").write_text(json.dumps({"value": v}))
+            (run / "_run.json").write_text("{}")
+            (run / "bad.json").write_text("{")
+            src = d / "w.js"
+            src.write_text(text.replace("__BATON_NAME__", "demo"))
+            args = {"runId": "r1", "runRoot": str(d / "runs")}
+            out = relay.embed_checkpoints(src, args, d / "out" / "script.js")
+            self.assertNotEqual(out, src)
+            js = ("const args=" + json.dumps(args) + ";const log=()=>{};const agent=()=>{throw new Error('agent called')};"
+                  "(async()=>{" + out.read_text() + "\nconst o={};for(const l of ['a','b','c'])o[l]=await step('p',{label:l});"
+                  "process.stdout.write(JSON.stringify(o))})().catch(e=>{console.error(e);process.exit(1)})")
+            (d / "t.js").write_text(js)
+            r = subprocess.run(["node", str(d / "t.js")], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr[-800:])
+            self.assertEqual(json.loads(r.stdout), vals)
+
+    def test_scripts_without_a_kit_or_checkpoints_are_launched_unchanged(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "w.js"
+            p.write_text("export const meta = {}")
+            self.assertEqual(relay.embed_checkpoints(p, {"runId": "x"}, Path(d) / "o.js"), p)
 
 
 if __name__ == "__main__":

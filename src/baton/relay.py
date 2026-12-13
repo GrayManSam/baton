@@ -15,12 +15,15 @@ relays are never used.
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as _dt
 import json
 import os
+import re
 import signal
 import subprocess
 import time
+import zlib
 from pathlib import Path
 
 DONE = "RELAY-DONE"
@@ -143,6 +146,154 @@ def _drop_lease(root: Path, n: int | None) -> None:
         pass
 
 
+# ── saved results, embedded in the script ───────────────────────────────────
+# Workflow scripts cannot read files, so the kit has an agent copy each checkpoint back. On a run with hundreds of
+# kilobytes of results that costs more than a hand-off saves. The relay can read files: it gives the session a copy of
+# the script with the index and the values embedded (deflate + base64), and the kit's two readers use those instead.
+
+_MAX_SCRIPT = 500_000  # the Workflow tool refuses scripts over 512 KiB
+_READ_LEDGER = "async function batonReadLedger("
+_LOAD_CHECKPOINT = "async function batonLoadCheckpoint("
+
+_EMBED_JS = r"""
+// ── saved results embedded by `baton relay` ──
+const BATON_EMBEDDED = __DATA__
+function batonInflate(b64) {
+  const A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+  const src = []
+  for (let i = 0, acc = 0, n = 0; i < b64.length; i++) {
+    const c = A.indexOf(b64[i])
+    if (c < 0) break
+    acc = ((acc << 6) | c) & 0xffffff; n += 6
+    if (n >= 8) { n -= 8; src.push((acc >> n) & 255) }
+  }
+  let pos = 0, bit = 0
+  const bits = (n) => { let v = 0; for (let i = 0; i < n; i++) { if (pos >= src.length) throw new Error('truncated'); v |= ((src[pos] >> bit) & 1) << i; if (++bit === 8) { bit = 0; pos++ } } return v }
+  const tree = (lens) => {
+    const count = new Array(16).fill(0), offs = new Array(16).fill(0), syms = []
+    for (const l of lens) count[l]++
+    count[0] = 0
+    for (let i = 1; i < 16; i++) offs[i] = offs[i - 1] + count[i - 1]
+    lens.forEach((l, i) => { if (l) syms[offs[l]++] = i })
+    return { count, syms }
+  }
+  const decode = (t) => {
+    let code = 0, first = 0, index = 0
+    for (let l = 1; l < 16; l++) {
+      code |= bits(1)
+      const c = t.count[l]
+      if (code - c < first) return t.syms[index + (code - first)]
+      index += c; first = (first + c) << 1; code <<= 1
+    }
+    throw new Error('bad code')
+  }
+  const LB = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258]
+  const LX = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0]
+  const DB = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577]
+  const DX = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13]
+  const out = []
+  let last = 0
+  while (!last) {
+    last = bits(1)
+    const type = bits(2)
+    if (type === 0) {
+      if (bit) { bit = 0; pos++ }
+      const len = src[pos] | (src[pos + 1] << 8); pos += 4
+      for (let i = 0; i < len; i++) out.push(src[pos++])
+      continue
+    }
+    let lt, dt
+    if (type === 1) {
+      lt = tree(Array.from({ length: 288 }, (_, i) => (i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8)))
+      dt = tree(new Array(30).fill(5))
+    } else {
+      const hl = bits(5) + 257, hd = bits(5) + 1, hc = bits(4) + 4, cl = new Array(19).fill(0)
+      for (let i = 0; i < hc; i++) cl[[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15][i]] = bits(3)
+      const ct = tree(cl), lens = []
+      while (lens.length < hl + hd) {
+        const s = decode(ct)
+        if (s < 16) { lens.push(s); continue }
+        const v = s === 16 ? lens[lens.length - 1] : 0
+        let n = s === 16 ? 3 + bits(2) : s === 17 ? 3 + bits(3) : 11 + bits(7)
+        while (n--) lens.push(v)
+      }
+      lt = tree(lens.slice(0, hl)); dt = tree(lens.slice(hl))
+    }
+    for (;;) {
+      const s = decode(lt)
+      if (s === 256) break
+      if (s < 256) { out.push(s); continue }
+      const len = LB[s - 257] + bits(LX[s - 257]), d = decode(dt), dist = DB[d] + bits(DX[d])
+      for (let i = 0; i < len; i++) out.push(out[out.length - dist])
+    }
+  }
+  let text = ''
+  for (let i = 0; i < out.length; i += 4096) text += String.fromCharCode(...out.slice(i, i + 4096))
+  return text
+}
+async function batonReadLedger() {
+  if (BATON_EMBEDDED.runDir !== RUN_DIR) return batonReadLedgerByAgent()
+  log(`baton: run ${BATON_RUN_ID}, ${BATON_EMBEDDED.index.length} checkpoint(s) embedded by the relay`)
+  return new Map(BATON_EMBEDDED.index.map((e) => [e.key, { size: e.size, mtime: e.mtime }]))
+}
+async function batonLoadCheckpoint(ckKey, name, schema) {
+  const packed = BATON_EMBEDDED.runDir === RUN_DIR ? BATON_EMBEDDED.values[ckKey] : undefined
+  if (packed !== undefined) {
+    try { return JSON.parse(batonInflate(packed)) } catch (e) { log(`baton: embedded result of ${name} is unreadable (${e.message}); loading it with an agent`) }
+  }
+  return batonLoadCheckpointByAgent(ckKey, name, schema)
+}
+
+"""
+
+
+def _pack(value) -> str:
+    c = zlib.compressobj(9, zlib.DEFLATED, -15)
+    return base64.b64encode(c.compress(json.dumps(value, separators=(",", ":")).encode()) + c.flush()).decode()
+
+
+def embed_checkpoints(script: Path, args: dict, out: Path) -> Path:
+    """Write a copy of `script` with this run's checkpoints embedded and return it; return `script` itself when there
+    is nothing to embed or the script has no baton kit (the kit then reads checkpoints with agents, as before)."""
+    try:
+        src = script.read_text()
+    except OSError:
+        return script
+    name = re.search(r"^const BATON_NAME = '([^']+)'", src, re.M)
+    if not name or src.count(_READ_LEDGER) != 1 or src.count(_LOAD_CHECKPOINT) != 1:
+        return script
+    run_id = re.sub(r"[^A-Za-z0-9._-]", "-", str(args["runId"]))
+    root = re.search(r"^const BATON_RUN_ROOT = .*'([^']+)'\s*$", src, re.M)
+    run_dir = args.get("runDir") or (f"{args.get('runRoot') or (root and root.group(1))}/{name.group(1)}/{run_id}")
+    index, values = [], {}
+    for p in sorted(Path(run_dir).glob("*.json")):
+        if p.name.startswith("_"):
+            continue
+        try:
+            v = json.loads(p.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(v, dict) and "value" in v:
+            st = p.stat()
+            index.append({"key": p.stem, "size": st.st_size, "mtime": int(st.st_mtime)})
+            values[p.stem] = _pack(v["value"])
+    if not index:
+        return script
+    room = _MAX_SCRIPT - len(src.encode()) - len(_EMBED_JS) - len(json.dumps(index)) - 2000
+    fit = {}
+    for k in sorted(values, key=lambda k: len(values[k])):  # what does not fit is still loaded by an agent
+        room -= len(values[k]) + len(k) + 8
+        if room < 0:
+            break
+        fit[k] = values[k]
+    data = json.dumps({"runDir": run_dir, "index": index, "values": fit})
+    src = src.replace(_LOAD_CHECKPOINT, "async function batonLoadCheckpointByAgent(")
+    src = src.replace(_READ_LEDGER, _EMBED_JS.replace("__DATA__", data) + "async function batonReadLedgerByAgent(")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(src)
+    return out
+
+
 # ── the pinned session ──────────────────────────────────────────────────────
 
 def session_prompt(script: str, args: dict, result_path: Path) -> str:
@@ -158,6 +309,14 @@ def session_prompt(script: str, args: dict, result_path: Path) -> str:
     )
 
 
+def _session_env() -> dict[str, str]:
+    """The session's environment. A headless session ends its turn once the workflow is launched, and Claude Code then
+    stops background work after 10 minutes by default, which kills every step longer than that. 0 waits for the
+    workflow; the relay's own usage checks (and --max-session-minutes) decide when a session ends.
+    """
+    return {**os.environ, "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0"}
+
+
 def _launch(n: int, prompt: str, cwd: Path, log_path: Path, cswap: str, script_dir: Path | None = None) -> subprocess.Popen:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log = open(log_path, "ab")
@@ -166,6 +325,7 @@ def _launch(n: int, prompt: str, cwd: Path, log_path: Path, cswap: str, script_d
         [cswap, "run", str(n), "--require-session", "--", "-p", prompt, "--output-format", "stream-json", "--verbose",
          *(["--add-dir", str(script_dir)] if script_dir else [])],
         cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+        env=_session_env(),
     )
 
 
@@ -235,7 +395,8 @@ def relay(script: str, args: dict, cwd: Path, handoff: float, weekly_max: float,
                     time.sleep(max(poll, 60))
             current = int(acct["number"])
             offset = log_path.stat().st_size if log_path.exists() else 0
-            proc = _launch(current, session_prompt(script, args, result_path), cwd, log_path, cswap, Path(script).parent)
+            launched = embed_checkpoints(Path(script), args, rdir / "script.js")  # fresh at every hand-off
+            proc = _launch(current, session_prompt(str(launched), args, result_path), cwd, log_path, cswap, launched.parent)
             status["hops"].append({"hop": hop, "account": current, "email": acct.get("email"), "at": _now()})
             save(state="running", account=current)
             reason = ""

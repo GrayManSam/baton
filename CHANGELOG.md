@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Relayed workflows are no longer stopped after 10 minutes.** Claude Code stops background work 10 minutes after a headless session's last turn, so a relayed step longer than that never finished and every hand-off started it again. Relay sessions now run with `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0`.
+- **Hand-offs no longer spend tokens on finished work.** The relay embeds the run's checkpoints (compressed) in the copy of the script it launches, so the kit reloads them without agents, byte for byte. Before, agents copied every result back at each hand-off. Results that would push the script past the Workflow tool's size limit are still loaded by an agent.
+
 ## 0.0.8a (2026-12-13)
 
 - **`baton watch`: a live view of every running workflow.** Claude Code's panel shows only the workflows of its own session, so relayed runs were invisible from the chat. `baton watch` reads the files every workflow writes and redraws every 2 s:
