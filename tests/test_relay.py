@@ -40,6 +40,7 @@ if sys.argv[1] == "list":
     print(open(os.path.join(state, "accounts.json")).read()); sys.exit(0)
 n = sys.argv[2]
 with open(os.path.join(state, "launches"), "a") as f: f.write(n + "\n")
+with open(os.path.join(state, "argv"), "a") as f: f.write(json.dumps(sys.argv[1:]) + "\n")
 prompt = sys.argv[sys.argv.index("-p") + 1]
 result = prompt.split("write its full result as JSON to ")[1].split(",")[0]
 if n == os.environ.get("FAKE_HANG", ""):
@@ -72,6 +73,8 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual((self.d / "launches").read_text().split(), ["6"])
         self.assertEqual(json.loads((self.d / "r" / "t1" / "status.json").read_text())["state"], "done")
         self.assertEqual(relay.leases(self.d / "r"), {})
+        argv = json.loads((self.d / "argv").read_text().splitlines()[0])
+        self.assertEqual(argv[argv.index("--add-dir") + 1], "/", "the script's folder is added so the Workflow tool can load it")
 
     def test_hands_off_when_the_pinned_account_fills_up(self):
         os.environ["FAKE_HANG"] = "6"

@@ -130,11 +130,13 @@ def session_prompt(script: str, args: dict, result_path: Path) -> str:
     )
 
 
-def _launch(n: int, prompt: str, cwd: Path, log_path: Path, cswap: str) -> subprocess.Popen:
+def _launch(n: int, prompt: str, cwd: Path, log_path: Path, cswap: str, script_dir: Path | None = None) -> subprocess.Popen:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log = open(log_path, "ab")
     return subprocess.Popen(
-        [cswap, "run", str(n), "--require-session", "--", "-p", prompt, "--output-format", "stream-json", "--verbose"],
+        # The Workflow tool only loads scripts from the working directory or an added one.
+        [cswap, "run", str(n), "--require-session", "--", "-p", prompt, "--output-format", "stream-json", "--verbose",
+         *(["--add-dir", str(script_dir)] if script_dir else [])],
         cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
     )
 
@@ -203,7 +205,7 @@ def relay(script: str, args: dict, cwd: Path, handoff: float, weekly_max: float,
             current = int(acct["number"])
             _take_lease(root, current, run_id)
             offset = log_path.stat().st_size if log_path.exists() else 0
-            proc = _launch(current, session_prompt(script, args, result_path), cwd, log_path, cswap)
+            proc = _launch(current, session_prompt(script, args, result_path), cwd, log_path, cswap, Path(script).parent)
             status["hops"].append({"hop": hop, "account": current, "email": acct.get("email"), "at": _now()})
             save(state="running", account=current)
             reason = ""
