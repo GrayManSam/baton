@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/banner.png" alt="baton: pixel-art runners on a track. A purple runner whose usage meter is full hands a brass baton to a fresh blue runner, saved checkpoints with green ticks stand behind them, and two more runners wait in their lanes" width="760">
+</p>
+
 # baton
 
 **Keep Claude Code and Antigravity (`agy`) workflows running when your account changes or hits a quota limit mid-run.**
@@ -40,6 +44,7 @@ with or without an account switcher.
 - [Quick start](#quick-start)
 - [How it works](#how-it-works)
 - [Resuming a run after a switch](#resuming-a-run-after-a-switch)
+- [Watch every run](#watch-every-run-baton-watch)
 - [Limiting what a switch can kill](#limiting-what-a-switch-can-kill)
 - [Linting and diagnosing runs](#linting-and-diagnosing-runs)
 - [Hand off to a fresh session](#hand-off-to-a-fresh-session)
@@ -194,6 +199,30 @@ baton relay status
 ```
 
 The relay runs the workflow in a headless Claude Code session pinned to one account with `cswap run N --require-session`, so a global account switch never pauses it. Before the pinned account runs out (`--handoff`, default 90 % of the 5-hour window; `--weekly-max`, default 95 %), the relay stops that session and starts the same workflow with the same `runId` on the account with the most headroom; checkpoints make it a resume. Run it under `systemd-run --user` (or tmux) so it outlives your terminal. It needs cswap and the baton kit in the script.
+
+```mermaid
+sequenceDiagram
+    participant R as baton relay
+    participant A as Session on account 3
+    participant B as Session on account 7
+    R->>A: cswap run 3: run the workflow (runId X)
+    A-->>R: steps finish, each saved as a checkpoint
+    Note over R,A: account 3 reaches 90 % of its 5-hour window
+    R->>A: stop
+    R->>B: cswap run 7: same workflow, same runId X
+    Note over B: saved results are already in the script, so finished steps return at once
+    B-->>R: the remaining steps run, then RELAY-DONE
+```
+
+- **No 10-minute cut-off.** A headless session ends its turn once the workflow starts, and Claude Code then stops background work after 10 minutes by default. Relay sessions run with `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0`, so long steps finish.
+- **Cheap hand-offs.** The relay embeds the run's saved results, compressed, in the copy of the script it launches, so finished steps come back without spending tokens.
+- **Only measurable accounts.** An account cswap cannot measure (an expired login, no usage reading) is never picked, and if `cswap list` fails for a moment a waiting relay tries again.
+
+## Watch every run: `baton watch`
+
+![baton watch: two relayed runs with their account, 5-hour usage bar, hand-offs and running steps, and a third run waiting for an account](docs/assets/watch.svg)
+
+`baton watch` redraws every 2 seconds: each relayed run with its account, usage and hand-offs, the steps running now and what each agent is doing, and the steps just finished. `↺` counts results reloaded from checkpoints. `--once` prints one frame.
 
 ## Limiting what a switch can kill
 
@@ -438,6 +467,10 @@ python3 -m unittest discover -s tests   # the CLI, briefs and hooks
 
 The kit lives in [`src/baton/data/kit.js`](src/baton/data/kit.js), and the
 CLI in [`src/baton/cli.py`](src/baton/cli.py).
+
+The README pictures are drawn by scripts, so they can be redrawn after a change:
+`python3 docs/assets/make_banner.py` (needs Pillow) and `python3 docs/assets/make_screens.py`
+(needs Rich; it renders `baton watch` from made-up runs, so no real run or account appears).
 
 ## License
 
