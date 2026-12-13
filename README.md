@@ -14,8 +14,10 @@ baton makes those runs pick up where they stopped:
   with the same `runId`, in this session or a new one, on any account, and
   finished steps are reused instead of redone.
 - **Honest failures.** An empty result, a quota/HTTP 429 error, or a limit or
-  account notice counts as a failure. baton retries once, then stops with a
-  message that says how to resume.
+  account notice never counts as a result. In Claude Code workflows these are
+  interruptions: the step restarts, up to 5 times, and is told to continue its
+  partial work. Real errors retry once. Then baton stops with a message that
+  says how to resume.
 - **Rules for Claude and Antigravity.** One command adds a short section to your
   `CLAUDE.md` or `GEMINI.md` that tells the assistant how to find and resume
   interrupted runs without asking.
@@ -28,7 +30,7 @@ baton makes those runs pick up where they stopped:
 It's one small Python CLI, with no dependencies and no service. It works
 with or without an account switcher.
 
-> Alpha software (`0.0.4a`). Commands and file formats can change before 1.0.
+> Alpha software (`0.0.5a`). Commands and file formats can change before 1.0.
 > The [roadmap](ROADMAP.md) shows what's next, including Codex, Grok Build
 > and GitHub Copilot.
 
@@ -131,8 +133,11 @@ For each step, the kit:
 3. returns the saved result if that key has one;
 4. otherwise runs the agent and asks it, as its last action, to write its
    result to `<key>.json` (to a `.tmp` file first, then moved into place);
-5. treats an empty result, or text that starts like a limit or account
-   notice, as a failure, retries once, then stops the workflow.
+5. treats an empty result, or a limit or account notice, as an interruption:
+   it restarts the step (up to 5 times) and tells the agent to continue any
+   partial work. Other errors retry once, then stop the workflow. After a login
+   change Claude Code holds new agents until you send a message; the kit waits
+   for that. (The Antigravity kit retries once in both cases.)
 
 Keys come from the content, so if an earlier step's output changes, every
 step that depends on it gets a new key and runs again. Two identical calls
@@ -161,7 +166,7 @@ to `0` to turn the warning off.
 | Not sure which runs were interrupted | `baton runs` lists runs, newest first, with their checkpoint counts. |
 | You know the run, not the call | `baton runs NAME ID --resume-hint` prints the exact call. |
 
-When a step fails twice, the error message now names both commands to run
+When a step gives up, the error message now names both commands to run
 next: `baton runs NAME ID --resume-hint` and `baton brief show`.
 
 `--resume-hint` looks for the script path in the handoff snapshots first,
