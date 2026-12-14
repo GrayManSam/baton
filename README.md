@@ -198,7 +198,7 @@ baton relay start --script ~/.claude/workflows/x.js --run-id 2026-12-13-x --args
 baton relay status
 ```
 
-The relay runs the workflow in a headless Claude Code session pinned to one account with `cswap run N --require-session`, so a global account switch never pauses it. Before the pinned account runs out (`--handoff`, default 90 % of the 5-hour window; `--weekly-max`, default 95 %), the relay stops that session and starts the same workflow with the same `runId` on the account with the most headroom; checkpoints make it a resume. Run it under `systemd-run --user` (or tmux) so it outlives your terminal. It needs cswap and the baton kit in the script.
+The relay runs the workflow in a headless Claude Code session pinned to one account with `cswap run N --require-session`, so a global account switch never pauses it. Before the pinned account runs out (`--handoff`, default 95 % of the 5-hour window; `--weekly-max`, default 98 %), the relay stops that session and starts the same workflow with the same `runId` on the account with the most headroom; checkpoints make it a resume. If no other account can take over, the session keeps going until 99 % instead of stopping, so the run never sits idle while its account still has room. A new session only starts on an account under `--start-below` (default 85 %). Run it under `systemd-run --user` (or tmux) so it outlives your terminal. It needs cswap and the baton kit in the script.
 
 ```mermaid
 sequenceDiagram
@@ -207,7 +207,7 @@ sequenceDiagram
     participant B as Session on account 7
     R->>A: cswap run 3: run the workflow (runId X)
     A-->>R: steps finish, each saved as a checkpoint
-    Note over R,A: account 3 reaches 90 % of its 5-hour window
+    Note over R,A: account 3 reaches 95 % of its 5-hour window
     R->>A: stop
     R->>B: cswap run 7: same workflow, same runId X
     Note over B: saved results are already in the script, so finished steps return at once

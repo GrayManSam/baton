@@ -121,6 +121,20 @@ def pick_account(accounts: list[dict], held: dict[int, str], start_below: float,
     return ok[0] if ok else None
 
 
+# Past the hand-off mark a session keeps going if no other account can take over, since stopping would only leave
+# the run idle while this account still has room. It stops here regardless, just short of the hard limit.
+HARD_LIMIT = 99.0
+
+
+def _should_hand_off(a: dict, accounts: list[dict], held: dict[int, str], start_below: float, weekly_max: float,
+                     allow: set[int] | None = None) -> bool:
+    """True when the pinned account `a` is past its hand-off mark and handing off now is worth it: another account can
+    take the run, or `a` is at the hard limit. Otherwise the session stays, so the run never sits idle waiting."""
+    if _pct(a, "fiveHour") >= HARD_LIMIT or _pct(a, "sevenDay") >= HARD_LIMIT:
+        return True
+    return pick_account(accounts, held, start_below, weekly_max, allow) is not None
+
+
 def _take_lease(root: Path, n: int, run_id: str) -> bool:
     """Claim account n atomically. False when a live relay already holds it (two relays started together)."""
     path = root / "leases" / f"{n}.json"
@@ -434,7 +448,8 @@ def relay(script: str, args: dict, cwd: Path, handoff: float, weekly_max: float,
                     break
                 time.sleep(poll)
                 try:
-                    a = next((x for x in read_accounts(cswap) if int(x.get("number", 0)) == current), None)
+                    accounts_now = read_accounts(cswap)
+                    a = next((x for x in accounts_now if int(x.get("number", 0)) == current), None)
                 except (OSError, ValueError, subprocess.SubprocessError):
                     continue
                 if max_session and time.monotonic() - began >= max_session:
@@ -443,10 +458,13 @@ def relay(script: str, args: dict, cwd: Path, handoff: float, weekly_max: float,
                     reason = "account disabled or removed"
                 elif not usable(a):
                     continue  # no reading right now (cswap could not measure it): keep the session, look again
-                elif _pct(a, "fiveHour") >= handoff:
-                    reason = f"5-hour window at {_pct(a, 'fiveHour'):.0f}%"
-                elif _pct(a, "sevenDay") >= weekly_max:
-                    reason = f"weekly window at {_pct(a, 'sevenDay'):.0f}%"
+                elif _pct(a, "fiveHour") >= handoff or _pct(a, "sevenDay") >= weekly_max:
+                    over = (f"5-hour window at {_pct(a, 'fiveHour'):.0f}%" if _pct(a, "fiveHour") >= handoff
+                            else f"weekly window at {_pct(a, 'sevenDay'):.0f}%")
+                    if _should_hand_off(a, accounts_now, leases(root), start_below, weekly_max, allow):
+                        reason = over
+                    elif status.get("state") != f"running: {over}, no account to hand to; staying until {HARD_LIMIT:.0f}%":
+                        save(state=f"running: {over}, no account to hand to; staying until {HARD_LIMIT:.0f}%")
                 if reason:
                     break
             status["hops"][-1]["ended"] = reason
@@ -490,9 +508,9 @@ def add_parser(sub) -> None:
     p.add_argument("--run-id", help="args.runId: the checkpoint key that makes every hand-off a resume")
     p.add_argument("--args", help="other workflow args as a JSON object")
     p.add_argument("--cwd", default=".", help="session working directory (the git repo, for worktree isolation)")
-    p.add_argument("--handoff", type=float, default=90.0, help="hand off when the pinned account's 5-hour window reaches this %% (default 90)")
-    p.add_argument("--start-below", type=float, default=75.0, help="only start on an account whose 5-hour window is below this %% (default 75)")
-    p.add_argument("--weekly-max", type=float, default=95.0, help="never use or keep an account whose weekly window is at or above this %% (default 95)")
+    p.add_argument("--handoff", type=float, default=95.0, help="hand off when the pinned account's 5-hour window reaches this %% and another account can take over (default 95)")
+    p.add_argument("--start-below", type=float, default=85.0, help="only start on an account whose 5-hour window is below this %% (default 85)")
+    p.add_argument("--weekly-max", type=float, default=98.0, help="never start on an account whose weekly window is at or above this %%, and hand off from one when another can take over (default 98)")
     p.add_argument("--poll", type=float, default=20.0, help="seconds between usage checks (default 20)")
     p.add_argument("--max-hops", type=int, default=40, help="give up after this many hand-offs (default 40)")
     p.add_argument("--accounts", help="comma-separated account numbers the relay may use (default: any enabled)")

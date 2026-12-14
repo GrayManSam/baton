@@ -183,3 +183,32 @@ class Cswap16(unittest.TestCase):
             state = json.loads((Path(d) / "r" / "t9" / "status.json").read_text())["state"]
         self.assertEqual(calls["n"], 2)
         self.assertIn("cswap list failed", state)
+
+
+class StayWhenNothingCanTakeOver(unittest.TestCase):
+    """Past the hand-off mark, a session only stops when another account can take the run or it is at the hard limit."""
+
+    def test_hands_off_when_another_account_has_room(self):
+        pinned, free = acct(1, five=96.0), acct(2, five=40.0)
+        self.assertTrue(relay._should_hand_off(pinned, [pinned, free], {1: "me"}, 85, 98))
+
+    def test_stays_when_every_other_account_is_busy(self):
+        pinned, busy = acct(1, five=96.0), acct(2, five=90.0)
+        self.assertFalse(relay._should_hand_off(pinned, [pinned, busy], {1: "me"}, 85, 98))
+
+    def test_stays_when_the_only_free_account_is_leased(self):
+        pinned, other = acct(1, five=96.0), acct(2, five=10.0)
+        self.assertFalse(relay._should_hand_off(pinned, [pinned, other], {1: "me", 2: "other-run"}, 85, 98))
+
+    def test_always_stops_at_the_hard_limit(self):
+        pinned, busy = acct(1, five=99.0), acct(2, five=90.0)
+        self.assertTrue(relay._should_hand_off(pinned, [pinned, busy], {1: "me"}, 85, 98))
+        weekly = acct(3, five=20.0, week=99.5)
+        self.assertTrue(relay._should_hand_off(weekly, [weekly], {3: "me"}, 85, 98))
+
+    def test_new_defaults(self):
+        import argparse
+        p = argparse.ArgumentParser(); sub = p.add_subparsers(dest="cmd")
+        relay.add_parser(sub)
+        ns = p.parse_args(["relay", "start"])
+        self.assertEqual((ns.start_below, ns.handoff, ns.weekly_max), (85.0, 95.0, 98.0))
