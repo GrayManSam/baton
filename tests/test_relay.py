@@ -212,3 +212,27 @@ class StayWhenNothingCanTakeOver(unittest.TestCase):
         relay.add_parser(sub)
         ns = p.parse_args(["relay", "start"])
         self.assertEqual((ns.start_below, ns.handoff, ns.weekly_max), (85.0, 95.0, 98.0))
+
+
+class ReservedAccounts(unittest.TestCase):
+    """weeklyCaps in ~/.config/baton/relay.json keep an account free for the owner's own chats."""
+
+    def test_caps_are_read_and_bad_files_ignored(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "relay.json"
+            p.write_text('{"weeklyCaps": {"13": 50}}')
+            self.assertEqual(relay.weekly_caps(p), {13: 50.0})
+            p.write_text("not json")
+            self.assertEqual(relay.weekly_caps(p), {})
+            self.assertEqual(relay.weekly_caps(Path(d) / "missing.json"), {})
+
+    def test_a_capped_account_is_not_picked_past_its_cap(self):
+        reserved, other = acct(13, five=5.0, week=55.0), acct(2, five=50.0, week=20.0)
+        self.assertEqual(relay.pick_account([reserved, other], {}, 85, 98, caps={13: 50})["number"], 2)
+        self.assertIsNone(relay.pick_account([reserved], {}, 85, 98, caps={13: 50}))
+        self.assertEqual(relay.pick_account([reserved], {}, 85, 98, caps={})["number"], 13)
+
+    def test_a_capped_account_is_left_even_with_nowhere_to_go(self):
+        reserved = acct(13, five=5.0, week=51.0)
+        with unittest.mock.patch.object(relay, "weekly_caps", lambda path=None: {13: 50.0}):
+            self.assertTrue(relay._should_hand_off(reserved, [reserved], {13: "me"}, 85, 98))

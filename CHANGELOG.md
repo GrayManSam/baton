@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Reserved accounts.** `weeklyCaps` in `~/.config/baton/relay.json` caps how much of an account's weekly limit relays may use, so it stays free for the owner's chats. A capped account is left at its cap even when no other account can take the run.
 - **Relays use more of each account.** A session past its hand-off mark keeps going while no other account can take the run, up to 99 %, instead of stopping and leaving the run idle. New defaults: start below 85 % of the 5-hour window (was 75), hand off at 95 % (was 90), weekly cap 98 % (was 95).
 - **cswap 1.6 support.** `baton relay` never starts a run on an account cswap cannot measure (`usage: null` with a `usageStatus` such as `token_expired`): read as 0 %, it looked like the account with the most headroom. A running session is not handed off while its reading is missing. If `cswap list` fails for a moment (cswap reinstalled or upgraded), a waiting relay retries instead of exiting. `baton watch` marks an unmeasured account.
 - **Switch confirmation.** The resume rules say Claude Code's switch confirmation is the default, and that the owner can turn it off with cswap's `claude.disableAccountDialog`; never by any other means. `baton doctor` shows the cswap version and whether the confirmation is on.

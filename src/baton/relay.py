@@ -99,12 +99,13 @@ def leases(root: Path | None = None) -> dict[int, str]:
 
 
 def pick_account(accounts: list[dict], held: dict[int, str], start_below: float, weekly_max: float,
-                 allow: set[int] | None = None) -> dict | None:
+                 allow: set[int] | None = None, caps: dict[int, float] | None = None) -> dict | None:
     """The account with the most 5-hour headroom that the relay may use, or None.
 
     Never: disabled accounts, the global (active) account, accounts leased by another relay, accounts at or over
     `start_below` on the 5-hour window or `weekly_max` on the weekly window, or accounts outside `allow`.
     """
+    caps = weekly_caps() if caps is None else caps
     ok = []
     for a in accounts:
         n = int(a.get("number", 0))
@@ -114,11 +115,29 @@ def pick_account(accounts: list[dict], held: dict[int, str], start_below: float,
             continue
         if not usable(a):
             continue
-        if _pct(a, "fiveHour") >= start_below or _pct(a, "sevenDay") >= weekly_max:
+        if _pct(a, "fiveHour") >= start_below or _pct(a, "sevenDay") >= _weekly_limit(a, weekly_max, caps):
             continue
         ok.append(a)
     ok.sort(key=lambda a: (_pct(a, "fiveHour"), _pct(a, "sevenDay")))
     return ok[0] if ok else None
+
+
+CONFIG = Path(os.path.expanduser("~/.config/baton/relay.json"))
+
+
+def weekly_caps(path: Path | None = None) -> dict[int, float]:
+    """Per-account weekly caps from ~/.config/baton/relay.json, e.g. {"weeklyCaps": {"13": 50}}: relays never start
+    on, and always leave, an account at or over its cap, so it keeps room for the owner's own chats. Read on every
+    check, so editing the file takes effect without restarting relays. A missing or broken file means no caps."""
+    try:
+        raw = json.loads((path or CONFIG).read_text()).get("weeklyCaps") or {}
+        return {int(k): float(v) for k, v in raw.items()}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
+def _weekly_limit(a: dict, weekly_max: float, caps: dict[int, float]) -> float:
+    return min(weekly_max, caps.get(int(a.get("number", 0)), weekly_max))
 
 
 # Past the hand-off mark a session keeps going if no other account can take over, since stopping would only leave
@@ -132,6 +151,9 @@ def _should_hand_off(a: dict, accounts: list[dict], held: dict[int, str], start_
     take the run, or `a` is at the hard limit. Otherwise the session stays, so the run never sits idle waiting."""
     if _pct(a, "fiveHour") >= HARD_LIMIT or _pct(a, "sevenDay") >= HARD_LIMIT:
         return True
+    cap = weekly_caps().get(int(a.get("number", 0)))
+    if cap is not None and _pct(a, "sevenDay") >= cap:
+        return True  # a reserved account is left at its cap even if the run has to wait
     return pick_account(accounts, held, start_below, weekly_max, allow) is not None
 
 
@@ -458,7 +480,7 @@ def relay(script: str, args: dict, cwd: Path, handoff: float, weekly_max: float,
                     reason = "account disabled or removed"
                 elif not usable(a):
                     continue  # no reading right now (cswap could not measure it): keep the session, look again
-                elif _pct(a, "fiveHour") >= handoff or _pct(a, "sevenDay") >= weekly_max:
+                elif _pct(a, "fiveHour") >= handoff or _pct(a, "sevenDay") >= _weekly_limit(a, weekly_max, weekly_caps()):
                     over = (f"5-hour window at {_pct(a, 'fiveHour'):.0f}%" if _pct(a, "fiveHour") >= handoff
                             else f"weekly window at {_pct(a, 'sevenDay'):.0f}%")
                     if _should_hand_off(a, accounts_now, leases(root), start_below, weekly_max, allow):
