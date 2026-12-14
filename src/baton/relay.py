@@ -127,6 +127,28 @@ def pick_account(accounts: list[dict], held: dict[int, str], start_below: float,
 CONFIG = Path(os.path.expanduser("~/.config/baton/relay.json"))
 
 
+def lane_accounts(name: str, path: Path | None = None) -> set[int] | None:
+    """Accounts of a named lane in ~/.config/baton/relay.json, e.g. {"lanes": {"vaelix": [1, 2, 17]}}. Read on every
+    check, like the caps, so adding an account to a lane reaches running relays without a restart. A missing lane
+    means no account (the relay waits) rather than every account, so a typo never spills work into another lane."""
+    try:
+        raw = (json.loads((path or CONFIG).read_text()).get("lanes") or {}).get(name)
+        return {int(x) for x in raw} if raw is not None else set()
+    except (OSError, ValueError, AttributeError, TypeError):
+        return set()
+
+
+def parse_accounts(spec: str | None):
+    """--accounts value: None (any enabled account), "1,2,9" (a fixed set) or "lane:NAME" (read live from relay.json).
+    Returns a set, None, or a zero-argument function giving the current set."""
+    if not spec:
+        return None
+    if spec.startswith("lane:"):
+        name = spec[5:]
+        return lambda: lane_accounts(name)
+    return {int(x) for x in spec.split(",")}
+
+
 def weekly_caps(path: Path | None = None) -> dict[int, float]:
     """Per-account weekly caps from ~/.config/baton/relay.json, e.g. {"weeklyCaps": {"13": 50}}: relays never start
     on, and always leave, an account at or over its cap, so it keeps room for the owner's own chats. Read on every
@@ -418,6 +440,11 @@ def relay(script: str, args: dict, cwd: Path, handoff: float, weekly_max: float,
           poll: float, max_hops: int, cswap: str, allow: set[int] | None, root: Path | None = None,
           max_session: float = 0.0) -> int:
     root = root or relay_root()
+    allow_spec = allow
+
+    def allowed() -> set[int] | None:
+        return allow_spec() if callable(allow_spec) else allow_spec
+
     run_id = str(args["runId"])
     rdir = root / run_id
     status_path, result_path, log_path = rdir / "status.json", rdir / "result.json", rdir / "session.log"
@@ -444,7 +471,7 @@ def relay(script: str, args: dict, cwd: Path, handoff: float, weekly_max: float,
                     save(state=f"waiting: cswap list failed ({type(e).__name__}); retrying")
                     time.sleep(max(poll, 60))
                     continue
-                acct = pick_account(accounts, leases(root), start_below, weekly_max, allow)
+                acct = pick_account(accounts, leases(root), start_below, weekly_max, allowed())
                 if acct is not None and not _take_lease(root, int(acct["number"]), run_id):
                     acct = None  # another relay claimed it a moment ago: pick again
                     continue
@@ -486,7 +513,7 @@ def relay(script: str, args: dict, cwd: Path, handoff: float, weekly_max: float,
                       or _pct(a, "sevenDay") >= _weekly_limit(a, weekly_max, weekly_caps())):
                     over = (f"5-hour window at {_pct(a, 'fiveHour'):.0f}%" if _pct(a, "fiveHour") >= handoff
                             else f"weekly window at {_pct(a, 'sevenDay'):.0f}%")
-                    if _should_hand_off(a, accounts_now, leases(root), start_below, weekly_max, allow):
+                    if _should_hand_off(a, accounts_now, leases(root), start_below, weekly_max, allowed()):
                         reason = over
                     elif status.get("state") != f"running: {over}, no account to hand to; staying until {HARD_LIMIT:.0f}%":
                         save(state=f"running: {over}, no account to hand to; staying until {HARD_LIMIT:.0f}%")
@@ -520,7 +547,7 @@ def cmd_relay(ns: argparse.Namespace) -> int:
         return 0
     args = json.loads(ns.args) if ns.args else {}
     args["runId"] = ns.run_id
-    allow = {int(x) for x in ns.accounts.split(",")} if ns.accounts else None
+    allow = parse_accounts(ns.accounts)
     script = str(Path(ns.script).expanduser().resolve())
     return relay(script, args, Path(ns.cwd).expanduser().resolve(), ns.handoff, ns.weekly_max, ns.start_below,
                  ns.poll, ns.max_hops, ns.cswap, allow, max_session=ns.max_session_minutes * 60)
@@ -538,7 +565,7 @@ def add_parser(sub) -> None:
     p.add_argument("--weekly-max", type=float, default=98.0, help="never start on an account whose weekly window is at or above this %%, and hand off from one when another can take over (default 98)")
     p.add_argument("--poll", type=float, default=20.0, help="seconds between usage checks (default 20)")
     p.add_argument("--max-hops", type=int, default=40, help="give up after this many hand-offs (default 40)")
-    p.add_argument("--accounts", help="comma-separated account numbers the relay may use (default: any enabled)")
+    p.add_argument("--accounts", help="account numbers the relay may use: \"1,2,9\", or \"lane:NAME\" to read the lane from ~/.config/baton/relay.json on every check (default: any enabled)")
     p.add_argument("--max-session-minutes", type=float, default=0.0, help="also hand off after this many minutes in one session (0 = off; useful for testing)")
     p.add_argument("--cswap", default="cswap", help="cswap executable")
     p.set_defaults(fn=cmd_relay)
