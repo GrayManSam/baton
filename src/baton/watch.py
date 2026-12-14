@@ -343,18 +343,34 @@ def cmd_watch(ns: argparse.Namespace) -> int:
         print(frame_text(projects, usage, shutil.get_terminal_size((120, 40)).columns, p, 0, ns.recent, ns.active_minutes, ns.all))
         return 0
     frame = 0
+    last = None
     try:
-        sys.stdout.write("\033[?25l")
+        # Alternate screen + hidden cursor. Each frame is drawn in place (home, overwrite each line,
+        # clear what is left) instead of clearing the whole screen first: the old "\033[2J" blanked
+        # the pane every frame, which flickered in tmux and terminals (owner, 2026-12-14).
+        sys.stdout.write("\033[?1049h\033[?25l")
         while True:
-            text = frame_text(projects, usage, shutil.get_terminal_size((120, 40)).columns, p, frame, ns.recent, ns.active_minutes, ns.all)
-            sys.stdout.write("\033[H\033[2J" + text + "\n")
-            sys.stdout.flush()
+            size = shutil.get_terminal_size((120, 40))
+            text = frame_text(projects, usage, size.columns, p, frame, ns.recent, ns.active_minutes, ns.all)
+            if text != last:
+                sys.stdout.write(paint_frame(text, size.lines))
+                sys.stdout.flush()
+                last = text
             frame += 1
             time.sleep(ns.interval)
     except KeyboardInterrupt:
         return 0
     finally:
-        sys.stdout.write("\033[?25h")
+        sys.stdout.write("\033[?25h\033[?1049l")
+        sys.stdout.flush()
+
+
+def paint_frame(text: str, rows: int) -> str:
+    """One frame as an in-place redraw: cursor home, each line followed by erase-to-end-of-line,
+    then erase below. Clipped to the screen height, so a long list never scrolls the pane
+    (scrolling every frame is the other half of the flicker)."""
+    lines = text.split("\n")[: max(1, rows)]
+    return "\033[H" + "\n".join(line + "\033[K" for line in lines) + "\033[J"
 
 
 def add_parser(sub) -> None:
