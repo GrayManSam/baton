@@ -117,6 +117,8 @@ def pick_account(accounts: list[dict], held: dict[int, str], start_below: float,
             continue
         if _pct(a, "fiveHour") >= start_below or _pct(a, "sevenDay") >= _weekly_limit(a, weekly_max, caps):
             continue
+        if int(a.get("number", 0)) in caps and _pct(a, "fiveHour") >= caps[int(a.get("number", 0))]:
+            continue  # a reserved account keeps half its 5-hour window for the owner too
         ok.append(a)
     ok.sort(key=lambda a: (_pct(a, "fiveHour"), _pct(a, "sevenDay")))
     return ok[0] if ok else None
@@ -142,7 +144,7 @@ def _weekly_limit(a: dict, weekly_max: float, caps: dict[int, float]) -> float:
 
 # Past the hand-off mark a session keeps going if no other account can take over, since stopping would only leave
 # the run idle while this account still has room. It stops here regardless, just short of the hard limit.
-HARD_LIMIT = 99.0
+HARD_LIMIT = 97.0  # cswap readings lag: at 98 % a session already hit the real limit
 
 
 def _should_hand_off(a: dict, accounts: list[dict], held: dict[int, str], start_below: float, weekly_max: float,
@@ -152,8 +154,8 @@ def _should_hand_off(a: dict, accounts: list[dict], held: dict[int, str], start_
     if _pct(a, "fiveHour") >= HARD_LIMIT or _pct(a, "sevenDay") >= HARD_LIMIT:
         return True
     cap = weekly_caps().get(int(a.get("number", 0)))
-    if cap is not None and _pct(a, "sevenDay") >= cap:
-        return True  # a reserved account is left at its cap even if the run has to wait
+    if cap is not None and (_pct(a, "sevenDay") >= cap or _pct(a, "fiveHour") >= cap):
+        return True  # a reserved account is left at its cap (either window) even if the run has to wait
     return pick_account(accounts, held, start_below, weekly_max, allow) is not None
 
 
@@ -480,7 +482,8 @@ def relay(script: str, args: dict, cwd: Path, handoff: float, weekly_max: float,
                     reason = "account disabled or removed"
                 elif not usable(a):
                     continue  # no reading right now (cswap could not measure it): keep the session, look again
-                elif _pct(a, "fiveHour") >= handoff or _pct(a, "sevenDay") >= _weekly_limit(a, weekly_max, weekly_caps()):
+                elif (_pct(a, "fiveHour") >= min(handoff, weekly_caps().get(current, handoff))
+                      or _pct(a, "sevenDay") >= _weekly_limit(a, weekly_max, weekly_caps())):
                     over = (f"5-hour window at {_pct(a, 'fiveHour'):.0f}%" if _pct(a, "fiveHour") >= handoff
                             else f"weekly window at {_pct(a, 'sevenDay'):.0f}%")
                     if _should_hand_off(a, accounts_now, leases(root), start_below, weekly_max, allow):
