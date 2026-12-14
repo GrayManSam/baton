@@ -152,10 +152,14 @@ def _session_and_workflow(log: Path) -> tuple[str | None, str | None]:
             e = json.loads(l)
         except ValueError:
             continue
+        if not isinstance(e, dict):
+            continue
         if e.get("type") == "system" and e.get("subtype") == "init":
             sid, wf = e.get("session_id"), None
-        for b in (e.get("message") or {}).get("content") or [] if isinstance((e.get("message") or {}).get("content"), list) else []:
-            if b.get("type") == "tool_result":
+        msg = e.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        for b in content if isinstance(content, list) else []:
+            if isinstance(b, dict) and b.get("type") == "tool_result":
                 m = re.search(r"Run ID: (wf_[0-9a-f]+-[0-9a-f]+)", str(b.get("content")))
                 if m:
                     wf = m.group(1)
@@ -254,7 +258,7 @@ def render(now: float, runs: list[dict], journals: list[dict], accounts: list[di
             line += f"account #{r['account']}   " + p(f"usage unknown ({a.get('usageStatus') or 'no reading'})", "yellow") + "   "
         elif r.get("account"):
             line += f"account #{r['account']}   5h {_bar(pct(a, 'fiveHour'), 10, p)}   week {pct(a, 'sevenDay'):.0f}%   "
-        line += p(f"hand-offs {max(0, len(r.get('hops', [])) - 1)}   up {_dur(now - (_ts(r.get('startedAt')) or now))}", "dim")
+        line += p(f"hand-offs {max(0, len(r.get('hops') or []) - 1)}   up {_dur(now - (_ts(r.get('startedAt')) or now))}", "dim")
         out.append(line)
         j = next((x for x in journals if r.get("workflowId") and f"/{r['workflowId']}/" in x["path"]), None)
         if j:
@@ -318,8 +322,50 @@ def _steps(j: dict, now: float, width: int, p: Paint, frame: int, recent: int, l
 
 # ── CLI ─────────────────────────────────────────────────────────────────────
 
+def codex_frame(root: Path, show_all: bool = False, assistant: str = "codex") -> str:
+    """Report durable progress without reading worker prompts or answers."""
+    from .swarm import active
+
+    rows = []
+    for path in root.glob("*/*/_run.json"):
+        folder = path.parent
+        try:
+            meta = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(meta, dict) or meta.get("assistant") != assistant:
+                continue
+            state = meta.get("status")
+            if state == "completed" and not show_all:
+                continue
+            if state == "running" and not active(folder):
+                state = "interrupted"
+            if state not in ("running", "interrupted", "waiting", "failed", "completed"):
+                state = "unknown"
+            count = sum(1 for f in folder.glob("*.json") if not f.name.startswith("_"))
+            total = meta.get("stepCount")
+            progress = f"{count}/{total}" if isinstance(total, int) else str(count)
+            mode = "dynamic" if assistant == "agy" else "relay" if meta.get("relay") else "direct"
+            name = ascii(folder.parent.name + "/" + folder.name)[1:-1]
+            drafts = sum(1 for _ in folder.glob("_draft-*.json")) if state == "waiting" else 0
+            review = f"  {drafts} awaiting review" if drafts else ""
+            rows.append((path.stat().st_mtime, f"  {name}  {mode}  {state}  {progress} checkpoints{review}"))
+        except (ValueError, OSError):
+            continue
+    return "\n".join([f"{assistant.title()} workbooks", *(line for _, line in sorted(rows, reverse=True))]) if rows else ""
+
+
 def frame_text(projects: Path, usage: Usage, width: int, p: Paint, frame: int, recent: int, active: float,
-               show_all: bool = False) -> str:
+               show_all: bool = False, assistant: str = "all") -> str:
+    from .cli import run_root
+
+    codex = codex_frame(run_root(), show_all) if assistant in ("codex", "all") else ""
+    if assistant == "codex":
+        return codex or "No active Codex workbooks."
+    gemini = codex_frame(run_root(), show_all, "gemini") if assistant in ("gemini", "all") else ""
+    if assistant == "gemini":
+        return gemini or "No active Gemini workbooks."
+    agy = codex_frame(run_root(), show_all, "agy") if assistant in ("agy", "all") else ""
+    if assistant == "agy":
+        return agy or "No active Antigravity workbooks."
     runs = relay_runs()
     journals = []
     for path in find_journals(projects, active):
@@ -327,7 +373,8 @@ def frame_text(projects: Path, usage: Usage, width: int, p: Paint, frame: int, r
             journals.append(read_journal(path))
         except OSError:
             continue
-    return render(time.time(), runs, journals, usage.get(), width, p, frame, recent, show_all)
+    legacy = render(time.time(), runs, journals, usage.get(), width, p, frame, recent, show_all)
+    return "\n".join(filter(None, (legacy, codex, gemini, agy)))
 
 
 def cmd_watch(ns: argparse.Namespace) -> int:
@@ -336,25 +383,42 @@ def cmd_watch(ns: argparse.Namespace) -> int:
     colour = sys.stdout.isatty() and not os.environ.get("NO_COLOR") and not ns.no_color
     p = Paint(colour)
     if ns.once:
-        print(frame_text(projects, usage, shutil.get_terminal_size((120, 40)).columns, p, 0, ns.recent, ns.active_minutes, ns.all))
+        print(frame_text(projects, usage, shutil.get_terminal_size((120, 40)).columns, p, 0, ns.recent, ns.active_minutes, ns.all, ns.assistant))
         return 0
     frame = 0
+    last = None
     try:
-        sys.stdout.write("\033[?25l")
+        # Alternate screen + hidden cursor. Each frame is drawn in place (home, overwrite each line,
+        # clear what is left) instead of clearing the whole screen first: the old "\033[2J" blanked
+        # the pane every frame, which flickered in tmux and terminals (owner, 2026-12-14).
+        sys.stdout.write("\033[?1049h\033[?25l")
         while True:
-            text = frame_text(projects, usage, shutil.get_terminal_size((120, 40)).columns, p, frame, ns.recent, ns.active_minutes, ns.all)
-            sys.stdout.write("\033[H\033[2J" + text + "\n")
-            sys.stdout.flush()
+            size = shutil.get_terminal_size((120, 40))
+            text = frame_text(projects, usage, size.columns, p, frame, ns.recent, ns.active_minutes, ns.all, ns.assistant)
+            if text != last:
+                sys.stdout.write(paint_frame(text, size.lines))
+                sys.stdout.flush()
+                last = text
             frame += 1
             time.sleep(ns.interval)
     except KeyboardInterrupt:
         return 0
     finally:
-        sys.stdout.write("\033[?25h")
+        sys.stdout.write("\033[?25h\033[?1049l")
+        sys.stdout.flush()
+
+
+def paint_frame(text: str, rows: int) -> str:
+    """One frame as an in-place redraw: cursor home, each line followed by erase-to-end-of-line,
+    then erase below. Clipped to the screen height, so a long list never scrolls the pane
+    (scrolling every frame is the other half of the flicker)."""
+    lines = text.split("\n")[: max(1, rows)]
+    return "\033[H" + "\n".join(line + "\033[K" for line in lines) + "\033[J"
 
 
 def add_parser(sub) -> None:
     p = sub.add_parser("watch", help="live view of every running workflow (relayed or not): steps, agents, accounts and usage")
+    p.add_argument("--assistant", choices=["claude", "codex", "gemini", "agy", "all"], default="all")
     p.add_argument("--once", action="store_true", help="print one frame and exit")
     p.add_argument("--interval", type=float, default=2.0, help="seconds between redraws (default 2)")
     p.add_argument("--recent", type=int, default=3, help="finished steps to show per run (default 3)")
