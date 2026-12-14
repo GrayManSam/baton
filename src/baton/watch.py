@@ -152,10 +152,14 @@ def _session_and_workflow(log: Path) -> tuple[str | None, str | None]:
             e = json.loads(l)
         except ValueError:
             continue
+        if not isinstance(e, dict):
+            continue
         if e.get("type") == "system" and e.get("subtype") == "init":
             sid, wf = e.get("session_id"), None
-        for b in (e.get("message") or {}).get("content") or [] if isinstance((e.get("message") or {}).get("content"), list) else []:
-            if b.get("type") == "tool_result":
+        msg = e.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        for b in content if isinstance(content, list) else []:
+            if isinstance(b, dict) and b.get("type") == "tool_result":
                 m = re.search(r"Run ID: (wf_[0-9a-f]+-[0-9a-f]+)", str(b.get("content")))
                 if m:
                     wf = m.group(1)

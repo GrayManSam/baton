@@ -236,3 +236,12 @@ class ReservedAccounts(unittest.TestCase):
         reserved = acct(13, five=5.0, week=51.0)
         with unittest.mock.patch.object(relay, "weekly_caps", lambda path=None: {13: 50.0}):
             self.assertTrue(relay._should_hand_off(reserved, [reserved], {13: "me"}, 85, 98))
+
+
+class WatchOddLogLines(unittest.TestCase):
+    def test_string_messages_do_not_crash_watch(self):
+        from baton import watch
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "session.log"
+            p.write_text('{"type":"system","subtype":"init","session_id":"s1"}\n{"type":"x","message":"plain text"}\n["a"]\n{"message":{"content":["str"]}}\n')
+            self.assertEqual(watch._session_and_workflow(p), ("s1", None))
