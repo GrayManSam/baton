@@ -26,7 +26,7 @@ import sys
 from importlib import resources
 from pathlib import Path
 
-from . import __version__, agy, brief, doctor, hooks, lint, ready, relay, watch, peer
+from . import __version__, agy, brief, doctor, hooks, lint, ready, relay, watch, peer, report
 
 START = "// ── baton kit v"
 END = "// ── end baton kit"
@@ -302,6 +302,7 @@ def main(argv: list[str] | None = None) -> int:
     ready.add_parser(sub)
     relay.add_parser(sub)
     peer.add_parser(sub)
+    report.add_parser(sub)
     watch.add_parser(sub)
     r = sub.add_parser("runs", help="list runs and checkpoints")
     r.add_argument("name", nargs="?")

@@ -59,3 +59,22 @@ class PeerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReportTests(unittest.TestCase):
+    def test_template_lists_blocked_runs_under_needs_you(self):
+        from baton import report
+        f = {"at": "2026-12-14 21:00 EST", "lanes": {"x": {"accounts": 3, "with_headroom": 1}},
+             "peers": {"codex": {"model": "m", "jobs_last_hour": 2, "ok_last_hour": 2, "spent_today_usd": 0,
+                                 "daily_cap_usd": None}},
+             "runs": [{"run": "r-a", "state": "done", "live": False, "steps": {}, "running_now": [],
+                       "started": "1 h ago", "result": {"status": "blocked", "scores": {}, "reasons": ["no signature"]}},
+                      {"run": "r-b", "state": "running", "live": True, "steps": {"done": 2, "running": 1},
+                       "running_now": ["build"], "started": "5 min ago", "result": None}]}
+        md = report.template(f)
+        needs = md.split("## Needs you")[1].split("## Progress")[0]
+        self.assertIn("r-a", needs)
+        self.assertIn("no signature", needs)
+        self.assertIn("r-b", md.split("## Progress")[1])
+        self.assertIn("1 of 3 accounts", md)
+        self.assertEqual(report._headline(md), "r-a needs a decision")
