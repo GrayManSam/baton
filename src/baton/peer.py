@@ -44,8 +44,22 @@ DEFAULTS = {
     "agentTypes": ["*"],
     "exclude": ["engagement-warden"],
     "codex": {"model": "gpt-6.3-astra", "maxParallel": 3, "timeoutMin": 90},
-    "grok": {"model": "grok-4.7", "maxParallel": 3, "timeoutMin": 90, "dailyUsdCap": 25.0},
+    # useApiKey false: run grok signed in with the grok.com subscription (flat monthly) instead of XAI_API_KEY
+    # (per-use billing). The API key wins when it is set, so baton removes it from grok's environment.
+    "grok": {"model": "grok-4.7", "maxParallel": 3, "timeoutMin": 90, "useApiKey": False, "dailyUsdCap": None},
 }
+
+
+def provider_env(provider: str, ps: dict) -> dict:
+    env = dict(os.environ)
+    if provider == "grok" and not ps.get("useApiKey"):
+        env.pop("XAI_API_KEY", None)
+    return env
+
+
+def billed(provider: str, ps: dict) -> bool:
+    """Whether a job's reported cost is real per-use billing (grok on an API key), not a subscription estimate."""
+    return provider == "grok" and bool(ps.get("useApiKey"))
 LIMIT = re.compile(r"usage limit|rate limit|quota|too many requests|\b429\b|insufficient (credit|balance|funds)|"
                    r"exceeded your|billing|out of credits|try again (later|in)", re.I)
 START, END = "<<<BATON-PEER-TASK {}>>>", "<<<END BATON-PEER-TASK {}>>>"
@@ -370,12 +384,14 @@ def _try(provider: str, spec: dict, s: dict, job: Path, errors: list[str]) -> di
         t0 = time.time()
         try:
             p = subprocess.run(cmd, cwd=spec["cwd"], capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                               timeout=float(ps.get("timeoutMin", 90)) * 60)
+                               timeout=float(ps.get("timeoutMin", 90)) * 60, env=provider_env(provider, ps))
             out, err, rc = p.stdout, p.stderr, p.returncode
         except subprocess.TimeoutExpired as e:
             out, err, rc = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or ""), "timed out", -1
         (job / f"{provider}.log").write_text((out or "")[-200000:] + "\n--- stderr ---\n" + (err or "")[-50000:])
         text, usd = answer(provider, job, out or "")
+        if not billed(provider, ps):
+            usd = 0.0  # subscription: the CLI's figure is an estimate, nothing is charged per job
         secs = round(time.time() - t0)
         if rc != 0 or not text.strip():
             why = "usage limit" if LIMIT.search((err or "") + (out or "")[-4000:]) else f"exit {rc}"
@@ -482,13 +498,15 @@ def cmd_check(ns: argparse.Namespace) -> int:
         d.mkdir(parents=True, exist_ok=True)
         cmd = command(provider, model, 'Reply with ONLY this JSON: {"ok": true}', d, d, None, exe)
         try:
-            p = subprocess.run(cmd, cwd=d, capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
+            p = subprocess.run(cmd, cwd=d, capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL,
+                               env=provider_env(provider, ps))
             text, usd = answer(provider, d, p.stdout)
+            usd = usd if billed(provider, ps) else 0
             ok = p.returncode == 0 and isinstance(last_json(text), dict)
         except subprocess.TimeoutExpired:
             ok, usd = False, 0
         print(f"{provider} ({model}) [{exe}]: {'ok' if ok else 'FAILED'}" + (f", ${usd:.4f}" if usd else "")
-              + (f", spent today ${spent_today(provider):.2f}" if provider == "grok" else ""))
+              + (", billed per use (API key)" if billed(provider, ps) else (", subscription" if provider == "grok" else "")))
         bad += not ok
     return 1 if bad else 0
 
