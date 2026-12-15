@@ -182,6 +182,67 @@ Return what it printed as value, exactly: every field and every character, with 
   return undefined
 }
 
+// ── peer providers (Codex, Grok) ───────────────────────────────────────────
+// args.peers (put there by `baton relay` from ~/.config/baton/relay.json) routes steps to other providers:
+// {order: ['codex','grok'], agentTypes: ['*'], cmd: 'PYTHONPATH=... python3 -m baton'}. A step opts in or out
+// with opts.peer (an array of providers, or false). A small dispatcher agent runs `baton peer run`, which reads
+// the task from that agent's own transcript (nothing is retyped), runs the provider in the step's working
+// directory, and writes the checkpoint. If no provider succeeds the step runs as a normal Claude agent.
+function batonPeerRoute(opts) {
+  if (opts.peer === false) return []
+  if (Array.isArray(opts.peer)) return opts.peer
+  const P = args && args.peers
+  if (!P || !Array.isArray(P.order) || !P.order.length) return []
+  const types = P.agentTypes || []
+  const t = opts.agentType || ''
+  if ((P.exclude || []).indexOf(t) >= 0) return []
+  if (types.indexOf('*') >= 0 ? !!t : types.indexOf(t) >= 0) return P.order
+  return []
+}
+
+async function batonPeerStep(prompt, opts, agentOpts, key, name, peers, restart) {
+  const P = (args && args.peers) || {}
+  const cmd = P.cmd || 'baton'
+  const nonce = `${BATON_RUN_ID || 'run'}.${key}`
+  const task = restart ? prompt + BATON_CONTINUE : prompt
+  const schemaBlock = opts.schema ? `\n<<<BATON-PEER-SCHEMA ${nonce}>>>\n${JSON.stringify(opts.schema)}\n<<<END BATON-PEER-SCHEMA ${nonce}>>>` : ''
+  const cp = RUN_DIR ? ` --checkpoint ${RUN_DIR}/${key}.json` : ''
+  const run = `${cmd} peer run --nonce ${nonce} --providers ${peers.join(',')}${opts.agentType ? ` --agent-type ${opts.agentType}` : ''}${cp} --cwd "$PWD"`
+  const dispatch = `You are a dispatcher for one workflow step. Do NOT do the task yourself and do not read or edit any files.
+Run exactly this shell command from your current working directory, with your shell tool's longest timeout (10 minutes):
+
+${run}
+
+It prints either {"state": "running"} (the job is still going: run the SAME command again, as many times as it takes) or one line that starts with <<<RESULT>>>. When you get the <<<RESULT>>> line, your final reply must be that line, copied exactly and in full, and nothing else.
+
+The task below is for the other provider; baton reads it from this message, so leave it alone.
+<<<BATON-PEER-TASK ${nonce}>>>
+${task}
+<<<END BATON-PEER-TASK ${nonce}>>>${schemaBlock}`
+  const { agentType, schema, ...rest } = agentOpts
+  let r = null
+  try {
+    r = await agent(dispatch, { ...rest, model: 'haiku', effort: 'low', label: `${name} → ${peers.join('/')}` })
+  } catch (e) {
+    log(`baton: ${name}: peer dispatcher failed (${(e && e.message) || e}); running it as a Claude step`)
+    return undefined
+  }
+  const text = typeof r === 'string' ? r : ''
+  const m = text.match(/<<<RESULT>>>([\s\S]*?)<<<END RESULT>>>/)
+  let res = null
+  try { res = m ? JSON.parse(m[1]) : null } catch (e) { res = null }
+  if (!res || !res.ok) {
+    log(`baton: ${name}: no peer finished it (${res && res.errors ? res.errors.join('; ') : 'no result line'}); running it as a Claude step`)
+    return undefined
+  }
+  if (opts.schema && (typeof res.result !== 'object' || res.result === null)) {
+    log(`baton: ${name}: ${res.provider} returned no structured result; running it as a Claude step`)
+    return undefined
+  }
+  log(`baton: ${name} done by ${res.provider} (${res.model}) in ${res.secs}s`)
+  return res.result
+}
+
 async function step(prompt, opts) {
   opts = opts || {}
   const { maxResultChars, ...agentOpts } = opts // baton-only options never reach agent()
@@ -204,6 +265,11 @@ async function step(prompt, opts) {
   const full = RUN_DIR ? `${prompt}
 
 CHECKPOINT (required, last action before you return): write your final result to ${RUN_DIR}/${key}.json as a JSON object {"value": <result>}, where <result> is exactly what you return (the structured object, or your final text as a JSON string). Write it to ${RUN_DIR}/${key}.json.tmp first, then mv it into place. Create the directory if needed.` : prompt
+  const peers = batonPeerRoute(opts)
+  if (peers.length) {
+    const viaPeer = await batonPeerStep(prompt, opts, agentOpts, key, name, peers, ledger.size > 0)
+    if (viaPeer !== undefined) return viaPeer
+  }
   let failures = 0, interruptions = 0, lastReason = ''
   while (failures < BATON_MAX_FAILURES && interruptions < BATON_MAX_INTERRUPTIONS) {
     // A resumed run, or any restart, may find half-finished work. The first try of

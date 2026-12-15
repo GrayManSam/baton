@@ -515,7 +515,10 @@ def relay(script: str, args: dict, cwd: Path, handoff: float, weekly_max: float,
             offset = log_path.stat().st_size if log_path.exists() else 0
             launched = embed_checkpoints(Path(script), args, rdir / "script.js")  # fresh at every hand-off
             model = session_model(acct)
-            proc = _launch(current, session_prompt(str(launched), args, result_path), cwd, log_path, cswap, launched.parent,
+            from . import peer as _peer  # noqa: PLC0415 - avoids an import cycle
+            pargs = _peer.kit_args()  # re-read on every hop, so peer routing edits apply to the next session
+            run_args = {**args, "peers": pargs} if pargs and "peers" not in args else args
+            proc = _launch(current, session_prompt(str(launched), run_args, result_path), cwd, log_path, cswap, launched.parent,
                            model=model)
             status["hops"].append({"hop": hop, "account": current, "email": acct.get("email"), "model": model or "default",
                                    "at": _now()})
