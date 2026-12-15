@@ -128,7 +128,7 @@ CONFIG = Path(os.path.expanduser("~/.config/baton/relay.json"))
 
 
 def lane_accounts(name: str, path: Path | None = None) -> set[int] | None:
-    """Accounts of a named lane in ~/.config/baton/relay.json, e.g. {"lanes": {"vaelix": [1, 2, 17]}}. Read on every
+    """Accounts of a named lane in ~/.config/baton/relay.json, e.g. {"lanes": {"work": [1, 2, 17]}}. Read on every
     check, like the caps, so adding an account to a lane reaches running relays without a restart. A missing lane
     means no account (the relay waits) rather than every account, so a typo never spills work into another lane."""
     try:
