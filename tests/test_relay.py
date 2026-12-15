@@ -245,3 +245,55 @@ class WatchOddLogLines(unittest.TestCase):
             p = Path(d) / "session.log"
             p.write_text('{"type":"system","subtype":"init","session_id":"s1"}\n{"type":"x","message":"plain text"}\n["a"]\n{"message":{"content":["str"]}}\n')
             self.assertEqual(watch._session_and_workflow(p), ("s1", None))
+
+
+class LaneTests(unittest.TestCase):
+    def test_lane_is_read_live_and_missing_lane_means_no_account(self):
+        from baton import relay as r
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "relay.json"
+            cfg.write_text(json.dumps({"lanes": {"work": [1, 2]}}))
+            self.assertEqual(r.lane_accounts("work", cfg), {1, 2})
+            cfg.write_text(json.dumps({"lanes": {"work": [1, 2, 17]}}))  # edited while running
+            self.assertEqual(r.lane_accounts("work", cfg), {1, 2, 17})
+            self.assertEqual(r.lane_accounts("typo", cfg), set())
+            cfg.write_text("{broken")
+            self.assertEqual(r.lane_accounts("work", cfg), set())
+
+    def test_parse_accounts(self):
+        from baton import relay as r
+        self.assertIsNone(r.parse_accounts(None))
+        self.assertEqual(r.parse_accounts("1,2,9"), {1, 2, 9})
+        f = r.parse_accounts("lane:work")
+        self.assertTrue(callable(f))
+        with unittest.mock.patch.object(r, "lane_accounts", return_value={5}) as m:
+            self.assertEqual(f(), {5})
+            m.assert_called_with("work")
+
+    def test_pick_respects_a_lane_set(self):
+        from baton import relay as r
+        accts = [{"number": n, "usageStatus": "ok", "usage": {"fiveHour": {"pct": 1}, "sevenDay": {"pct": 1}}} for n in (1, 17, 18)]
+        self.assertEqual(r.pick_account(accts, {}, 85, 98, allow={17}, caps={})["number"], 17)
+        self.assertIsNone(r.pick_account(accts, {}, 85, 98, allow=set(), caps={}))
+
+
+class ModelTests(unittest.TestCase):
+    def _acct(self, n, fable):
+        return {"number": n, "usageStatus": "ok", "usage": {"fiveHour": {"pct": 1}, "sevenDay": {"pct": 1},
+                                                            "scoped": [{"name": "Fable", "pct": fable}]}}
+
+    def test_configured_model_until_its_window_is_spent(self):
+        from baton import relay as r
+        models = {3: "claude-fable-5-2"}
+        self.assertEqual(r.session_model(self._acct(3, 40), models), "claude-fable-5-2")
+        self.assertIsNone(r.session_model(self._acct(3, 100), models))  # falls back to the default model
+        self.assertIsNone(r.session_model(self._acct(9, 0), models))    # not configured
+
+    def test_models_file(self):
+        from baton import relay as r
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "relay.json"
+            cfg.write_text(json.dumps({"models": {"3": "claude-fable-5-2"}}))
+            self.assertEqual(r.account_models(cfg), {3: "claude-fable-5-2"})
+            cfg.write_text("{bad")
+            self.assertEqual(r.account_models(cfg), {})

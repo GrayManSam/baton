@@ -73,3 +73,32 @@ class Watch(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SmoothRedrawTests(unittest.TestCase):
+    def test_clip_keeps_colour_and_never_exceeds_width(self):
+        line = "\033[1mhello\033[0m world, this is long"
+        out = watch.clip_ansi(line, 8)
+        self.assertEqual(watch._SGR.sub("", out), "hello wo")
+        self.assertIn("\033[1m", out)
+
+    def test_diff_sends_only_changed_rows(self):
+        self.assertEqual(watch.draw_diff(["a", "b"], ["a", "b"], False), "")
+        out = watch.draw_diff(["a", "b"], ["a", "c"], False)
+        self.assertIn("\033[2;1H", out)
+        self.assertNotIn("\033[1;1H", out)
+        self.assertTrue(out.startswith("\033[?2026h") and out.endswith("\033[?2026l"))
+
+    def test_cache_rereads_only_when_the_file_changes(self):
+        import tempfile
+        calls = []
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "log"
+            f.write_text("one")
+            read = lambda p: (calls.append(1), p.read_text())[1]  # noqa: E731
+            self.assertEqual(watch._cached("t", f, read), "one")
+            self.assertEqual(watch._cached("t", f, read), "one")
+            self.assertEqual(len(calls), 1)
+            f.write_text("two!")
+            self.assertEqual(watch._cached("t", f, read), "two!")
+            self.assertEqual(len(calls), 2)

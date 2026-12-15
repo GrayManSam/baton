@@ -127,6 +127,60 @@ def pick_account(accounts: list[dict], held: dict[int, str], start_below: float,
 CONFIG = Path(os.path.expanduser("~/.config/baton/relay.json"))
 
 
+def lane_accounts(name: str, path: Path | None = None) -> set[int] | None:
+    """Accounts of a named lane in ~/.config/baton/relay.json, e.g. {"lanes": {"work": [1, 2, 17]}}. Read on every
+    check, like the caps, so adding an account to a lane reaches running relays without a restart. A missing lane
+    means no account (the relay waits) rather than every account, so a typo never spills work into another lane."""
+    try:
+        raw = (json.loads((path or CONFIG).read_text()).get("lanes") or {}).get(name)
+        return {int(x) for x in raw} if raw is not None else set()
+    except (OSError, ValueError, AttributeError, TypeError):
+        return set()
+
+
+def parse_accounts(spec: str | None):
+    """--accounts value: None (any enabled account), "1,2,9" (a fixed set) or "lane:NAME" (read live from relay.json).
+    Returns a set, None, or a zero-argument function giving the current set."""
+    if not spec:
+        return None
+    if spec.startswith("lane:"):
+        name = spec[5:]
+        return lambda: lane_accounts(name)
+    return {int(x) for x in spec.split(",")}
+
+
+def account_models(path: Path | None = None) -> dict[int, str]:
+    """Per-account session model from ~/.config/baton/relay.json, e.g. {"models": {"3": "claude-fable-5-2"}}. Read at
+    every launch. Accounts not listed run Claude Code's default model."""
+    try:
+        raw = json.loads((path or CONFIG).read_text()).get("models") or {}
+        return {int(k): str(v) for k, v in raw.items() if v}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
+def _model_window(acct: dict, model: str) -> float | None:
+    """The account's own weekly window for `model` (cswap's "scoped" readings, e.g. name "Fable"), or None."""
+    for w in ((acct.get("usage") or {}).get("scoped") or []):
+        if isinstance(w, dict) and str(w.get("name", "")).lower() in model.lower():
+            try:
+                return float(w.get("pct") or 0.0)
+            except (TypeError, ValueError):
+                return 100.0
+    return None
+
+
+def session_model(acct: dict, models: dict[int, str] | None = None) -> str | None:
+    """The model to start a session with on `acct`: its configured model while that model's own window has room,
+    otherwise None (Claude Code's default), so a spent Fable window never blocks an account that has general room."""
+    models = account_models() if models is None else models
+    m = models.get(int(acct.get("number", 0)))
+    if not m:
+        return None
+    pct = _model_window(acct, m)
+    return None if pct is not None and pct >= HARD_LIMIT else m
+
+
 def weekly_caps(path: Path | None = None) -> dict[int, float]:
     """Per-account weekly caps from ~/.config/baton/relay.json, e.g. {"weeklyCaps": {"13": 50}}: relays never start
     on, and always leave, an account at or over its cap, so it keeps room for the owner's own chats. Read on every
@@ -367,13 +421,14 @@ def _session_env() -> dict[str, str]:
     return {**os.environ, "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0"}
 
 
-def _launch(n: int, prompt: str, cwd: Path, log_path: Path, cswap: str, script_dir: Path | None = None) -> subprocess.Popen:
+def _launch(n: int, prompt: str, cwd: Path, log_path: Path, cswap: str, script_dir: Path | None = None,
+            model: str | None = None) -> subprocess.Popen:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log = open(log_path, "ab")
     return subprocess.Popen(
         # The Workflow tool only loads scripts from the working directory or an added one.
         [cswap, "run", str(n), "--require-session", "--", "-p", prompt, "--output-format", "stream-json", "--verbose",
-         *(["--add-dir", str(script_dir)] if script_dir else [])],
+         *(["--add-dir", str(script_dir)] if script_dir else []), *(["--model", model] if model else [])],
         cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
         env=_session_env(),
     )
@@ -418,6 +473,11 @@ def relay(script: str, args: dict, cwd: Path, handoff: float, weekly_max: float,
           poll: float, max_hops: int, cswap: str, allow: set[int] | None, root: Path | None = None,
           max_session: float = 0.0) -> int:
     root = root or relay_root()
+    allow_spec = allow
+
+    def allowed() -> set[int] | None:
+        return allow_spec() if callable(allow_spec) else allow_spec
+
     run_id = str(args["runId"])
     rdir = root / run_id
     status_path, result_path, log_path = rdir / "status.json", rdir / "result.json", rdir / "session.log"
@@ -444,7 +504,7 @@ def relay(script: str, args: dict, cwd: Path, handoff: float, weekly_max: float,
                     save(state=f"waiting: cswap list failed ({type(e).__name__}); retrying")
                     time.sleep(max(poll, 60))
                     continue
-                acct = pick_account(accounts, leases(root), start_below, weekly_max, allow)
+                acct = pick_account(accounts, leases(root), start_below, weekly_max, allowed())
                 if acct is not None and not _take_lease(root, int(acct["number"]), run_id):
                     acct = None  # another relay claimed it a moment ago: pick again
                     continue
@@ -454,8 +514,14 @@ def relay(script: str, args: dict, cwd: Path, handoff: float, weekly_max: float,
             current = int(acct["number"])
             offset = log_path.stat().st_size if log_path.exists() else 0
             launched = embed_checkpoints(Path(script), args, rdir / "script.js")  # fresh at every hand-off
-            proc = _launch(current, session_prompt(str(launched), args, result_path), cwd, log_path, cswap, launched.parent)
-            status["hops"].append({"hop": hop, "account": current, "email": acct.get("email"), "at": _now()})
+            model = session_model(acct)
+            from . import peer as _peer  # noqa: PLC0415 - avoids an import cycle
+            pargs = _peer.kit_args()  # re-read on every hop, so peer routing edits apply to the next session
+            run_args = {**args, "peers": pargs} if pargs and "peers" not in args else args
+            proc = _launch(current, session_prompt(str(launched), run_args, result_path), cwd, log_path, cswap, launched.parent,
+                           model=model)
+            status["hops"].append({"hop": hop, "account": current, "email": acct.get("email"), "model": model or "default",
+                                   "at": _now()})
             save(state="running", account=current)
             reason = ""
             began = time.monotonic()
@@ -482,11 +548,14 @@ def relay(script: str, args: dict, cwd: Path, handoff: float, weekly_max: float,
                     reason = "account disabled or removed"
                 elif not usable(a):
                     continue  # no reading right now (cswap could not measure it): keep the session, look again
+                elif model and (_model_window(a, model) or 0.0) >= HARD_LIMIT:
+                    # its own model window ran out: start again, on the default model if nothing better is free
+                    reason = f"{model} window at {_model_window(a, model):.0f}%"
                 elif (_pct(a, "fiveHour") >= min(handoff, weekly_caps().get(current, handoff))
                       or _pct(a, "sevenDay") >= _weekly_limit(a, weekly_max, weekly_caps())):
                     over = (f"5-hour window at {_pct(a, 'fiveHour'):.0f}%" if _pct(a, "fiveHour") >= handoff
                             else f"weekly window at {_pct(a, 'sevenDay'):.0f}%")
-                    if _should_hand_off(a, accounts_now, leases(root), start_below, weekly_max, allow):
+                    if _should_hand_off(a, accounts_now, leases(root), start_below, weekly_max, allowed()):
                         reason = over
                     elif status.get("state") != f"running: {over}, no account to hand to; staying until {HARD_LIMIT:.0f}%":
                         save(state=f"running: {over}, no account to hand to; staying until {HARD_LIMIT:.0f}%")
@@ -520,7 +589,7 @@ def cmd_relay(ns: argparse.Namespace) -> int:
         return 0
     args = json.loads(ns.args) if ns.args else {}
     args["runId"] = ns.run_id
-    allow = {int(x) for x in ns.accounts.split(",")} if ns.accounts else None
+    allow = parse_accounts(ns.accounts)
     script = str(Path(ns.script).expanduser().resolve())
     return relay(script, args, Path(ns.cwd).expanduser().resolve(), ns.handoff, ns.weekly_max, ns.start_below,
                  ns.poll, ns.max_hops, ns.cswap, allow, max_session=ns.max_session_minutes * 60)
@@ -538,7 +607,7 @@ def add_parser(sub) -> None:
     p.add_argument("--weekly-max", type=float, default=98.0, help="never start on an account whose weekly window is at or above this %%, and hand off from one when another can take over (default 98)")
     p.add_argument("--poll", type=float, default=20.0, help="seconds between usage checks (default 20)")
     p.add_argument("--max-hops", type=int, default=40, help="give up after this many hand-offs (default 40)")
-    p.add_argument("--accounts", help="comma-separated account numbers the relay may use (default: any enabled)")
+    p.add_argument("--accounts", help="account numbers the relay may use: \"1,2,9\", or \"lane:NAME\" to read the lane from ~/.config/baton/relay.json on every check (default: any enabled)")
     p.add_argument("--max-session-minutes", type=float, default=0.0, help="also hand off after this many minutes in one session (0 = off; useful for testing)")
     p.add_argument("--cswap", default="cswap", help="cswap executable")
     p.set_defaults(fn=cmd_relay)

@@ -32,6 +32,27 @@ TAIL_BYTES = 96_000
 
 # ── reading ─────────────────────────────────────────────────────────────────
 
+_CACHE: dict[tuple[str, str], tuple[tuple[int, int], object]] = {}
+
+
+def _cached(kind: str, path: Path, fn):
+    """fn(path), remembered until the file changes (mtime or size). The watch redraws many times a second, but the
+    logs it reads change far less often: an unchanged file costs one stat() instead of a re-read and re-parse."""
+    try:
+        st = path.stat()
+        key = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = (0, -1)
+    hit = _CACHE.get((kind, str(path)))
+    if hit and hit[0] == key:
+        return hit[1]
+    val = fn(path)
+    _CACHE[(kind, str(path))] = (key, val)
+    if len(_CACHE) > 4000:  # long sessions: drop the oldest half
+        for k in list(_CACHE)[:2000]:
+            _CACHE.pop(k, None)
+    return val
+
 def _ts(s: str | None) -> float | None:
     if not s:
         return None
@@ -79,7 +100,7 @@ def read_journal(path: Path) -> dict:
     for a in order:
         s = steps[a]
         lines = _tail_lines(path.parent / f"agent-{a}.jsonl", 8_000)
-        first = _first_ts(path.parent / f"agent-{a}.jsonl")
+        first = _cached("first", path.parent / f"agent-{a}.jsonl", _first_ts)
         last = None
         for l in reversed(lines):
             try:
@@ -138,7 +159,7 @@ def relay_runs(root: Path | None = None) -> list[dict]:
         except (OSError, ValueError):
             continue
         s["alive"] = _relay._pid_alive(int(s.get("pid", 0)))
-        s["sessionId"], s["workflowId"] = _session_and_workflow(p.parent / "session.log")
+        s["sessionId"], s["workflowId"] = _cached("sw", p.parent / "session.log", _session_and_workflow)
         out.append(s)
     out.sort(key=lambda s: s.get("startedAt", ""), reverse=True)
     return out
@@ -180,18 +201,34 @@ def find_journals(projects: Path, active_minutes: float = ACTIVE_MINUTES) -> lis
 
 
 class Usage:
-    """`cswap list --json`, cached."""
+    """`cswap list --json`, cached. With start(), a background thread refreshes it, so the screen never waits on cswap
+    (a usage refresh can take seconds when cswap asks the server); get() always returns at once."""
 
     def __init__(self, cswap: str = "cswap", ttl: float = 30.0):
         self.cswap, self.ttl, self.at, self.rows = cswap, ttl, 0.0, []
+        self._thread = None
+
+    def _fetch(self) -> None:
+        try:
+            self.rows = _relay.read_accounts(self.cswap)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        self.at = time.time()
+
+    def start(self) -> "Usage":
+        import threading
+
+        def loop():
+            while True:
+                self._fetch()
+                time.sleep(self.ttl)
+        self._thread = threading.Thread(target=loop, name="baton-watch-usage", daemon=True)
+        self._thread.start()
+        return self
 
     def get(self) -> list[dict]:
-        if time.time() - self.at > self.ttl:
-            try:
-                self.rows = _relay.read_accounts(self.cswap)
-            except (OSError, ValueError, subprocess.SubprocessError):
-                pass
-            self.at = time.time()
+        if self._thread is None and time.time() - self.at > self.ttl:
+            self._fetch()
         return self.rows
 
 
@@ -306,7 +343,7 @@ def _steps(j: dict, now: float, width: int, p: Paint, frame: int, recent: int, l
         out.append("   " + p(" · ", "grey").join(parts))
     for s in [s for s in steps if s["state"] == "running"]:
         icon = (SPIN[frame % len(SPIN)] if p.on else "●") if live else "⏸"
-        doing = agent_doing(Path(j["path"]).parent / f"agent-{s['agentId']}.jsonl")
+        doing = _cached("doing", Path(j["path"]).parent / f"agent-{s['agentId']}.jsonl", agent_doing)
         if not live:
             doing = "stopped: " + doing
         label = _cut(s["label"], 34)
@@ -322,8 +359,8 @@ def _steps(j: dict, now: float, width: int, p: Paint, frame: int, recent: int, l
 
 # ── CLI ─────────────────────────────────────────────────────────────────────
 
-def frame_text(projects: Path, usage: Usage, width: int, p: Paint, frame: int, recent: int, active: float,
-               show_all: bool = False) -> str:
+def collect(projects: Path, active: float) -> tuple[list[dict], list[dict]]:
+    """Relayed runs and recently changed workflow journals."""
     runs = relay_runs()
     journals = []
     for path in find_journals(projects, active):
@@ -331,36 +368,109 @@ def frame_text(projects: Path, usage: Usage, width: int, p: Paint, frame: int, r
             journals.append(read_journal(path))
         except OSError:
             continue
+    return runs, journals
+
+
+def frame_text(projects: Path, usage: Usage, width: int, p: Paint, frame: int, recent: int, active: float,
+               show_all: bool = False) -> str:
+    runs, journals = collect(projects, active)
     return render(time.time(), runs, journals, usage.get(), width, p, frame, recent, show_all)
 
 
+_SGR = re.compile(r"\033\[[0-9;?]*[A-Za-z]")
+
+
+def clip_ansi(line: str, width: int) -> str:
+    """Cut a coloured line to `width` visible cells, keeping its colour codes, so no line ever wraps."""
+    out, used, i = [], 0, 0
+    while i < len(line):
+        m = _SGR.match(line, i)
+        if m:
+            out.append(m.group(0))
+            i = m.end()
+            continue
+        if used >= width:
+            break
+        out.append(line[i])
+        used += 1
+        i += 1
+    return "".join(out) + "\033[0m"
+
+
+def frame_rows(text: str, cols: int, lines: int) -> list[str]:
+    rows = [clip_ansi(r, cols) for r in text.split("\n")[: max(1, lines)]]
+    return rows + [""] * (lines - len(rows))
+
+
+def draw_diff(prev: list[str], rows: list[str], full: bool) -> str:
+    """Bytes that turn the screen from `prev` into `rows`: only changed rows, inside a synchronized-output block so
+    the terminal never shows half a frame. Each row is cleared first, then written (a trailing erase after a
+    full-width row would wipe its last cell)."""
+    parts = []
+    for i, r in enumerate(rows):
+        if full or i >= len(prev) or prev[i] != r:
+            parts.append(f"\033[{i + 1};1H\033[0m\033[2K{r}")
+    if not parts:
+        return ""
+    return "\033[?2026h" + ("\033[2J" if full else "") + "".join(parts) + "\033[?2026l"
+
+
 def cmd_watch(ns: argparse.Namespace) -> int:
+    import signal
+
     projects = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
-    usage = Usage(ns.cswap)
     colour = sys.stdout.isatty() and not os.environ.get("NO_COLOR") and not ns.no_color
     p = Paint(colour)
     if ns.once:
+        usage = Usage(ns.cswap)
         print(frame_text(projects, usage, shutil.get_terminal_size((120, 40)).columns, p, 0, ns.recent, ns.active_minutes, ns.all))
         return 0
-    frame = 0
+    usage = Usage(ns.cswap).start()
+    resized = [True]
+    signal.signal(signal.SIGWINCH, lambda *_: resized.__setitem__(0, True))
+    frame_s = 1.0 / max(1.0, ns.fps)
+    prev: list[str] = []
+    runs: list[dict] = []
+    journals: list[dict] = []
+    data_at = 0.0
     try:
-        sys.stdout.write("\033[?25l")
+        # Alternate screen, hidden cursor, no line wrap. The data is read once a second (unchanged files cost one
+        # stat); the screen is redrawn ns.fps times a second from it, so spinners and timers move smoothly and
+        # only rows that changed are sent (owner, 2026-12-14: the tab froze and refreshed slowly).
+        sys.stdout.write("\033[?1049h\033[?25l\033[?7l")
+        nxt = time.monotonic()
         while True:
-            text = frame_text(projects, usage, shutil.get_terminal_size((120, 40)).columns, p, frame, ns.recent, ns.active_minutes, ns.all)
-            sys.stdout.write("\033[H\033[2J" + text + "\n")
-            sys.stdout.flush()
-            frame += 1
-            time.sleep(ns.interval)
+            now = time.time()
+            if now - data_at >= ns.interval:
+                runs, journals = collect(projects, ns.active_minutes)
+                data_at = now
+            full = resized[0]
+            resized[0] = False
+            size = shutil.get_terminal_size((120, 40))
+            text = render(now, runs, journals, usage.get(), size.columns, p, int(now * 10), ns.recent, ns.all)
+            rows = frame_rows(text, size.columns, size.lines)
+            out = draw_diff(prev, rows, full)
+            if out:
+                sys.stdout.write(out)
+                sys.stdout.flush()
+            prev = rows
+            nxt += frame_s
+            delay = nxt - time.monotonic()
+            if delay < -frame_s:  # fell behind (machine busy): resync instead of racing to catch up
+                nxt, delay = time.monotonic(), 0.0
+            time.sleep(max(0.0, delay))
     except KeyboardInterrupt:
         return 0
     finally:
-        sys.stdout.write("\033[?25h")
+        sys.stdout.write("\033[0m\033[?7h\033[?25h\033[?1049l")
+        sys.stdout.flush()
 
 
 def add_parser(sub) -> None:
     p = sub.add_parser("watch", help="live view of every running workflow (relayed or not): steps, agents, accounts and usage")
     p.add_argument("--once", action="store_true", help="print one frame and exit")
-    p.add_argument("--interval", type=float, default=2.0, help="seconds between redraws (default 2)")
+    p.add_argument("--interval", type=float, default=1.0, help="seconds between reads of the logs (default 1)")
+    p.add_argument("--fps", type=float, default=10.0, help="redraws a second; the spinner has 10 steps a second, so more only costs CPU (default 10)")
     p.add_argument("--recent", type=int, default=3, help="finished steps to show per run (default 3)")
     p.add_argument("--active-minutes", type=float, default=ACTIVE_MINUTES, help="show workflows changed this recently (default 30)")
     p.add_argument("--all", action="store_true", help="also show stopped workflows")
