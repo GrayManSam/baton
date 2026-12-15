@@ -202,6 +202,34 @@ def fits(obj, schema: dict | None) -> bool:
 
 # ── providers ───────────────────────────────────────────────────────────────
 
+_CANDIDATES = {
+    # Background services don't get the shell's PATH (fnm's per-shell node path, ~/.grok/bin), and codex's launcher
+    # is a node script; the npm package also ships the native binary, which needs no node.
+    "codex": ["~/.local/share/fnm/node-versions/*/installation/lib/node_modules/@openai/codex/node_modules/"
+              "@openai/codex-linux-x64/vendor/*/bin/codex",
+              "~/.local/share/fnm/node-versions/*/installation/bin/codex", "~/.npm-global/bin/codex",
+              "/usr/local/bin/codex"],
+    "grok": ["~/.grok/bin/grok", "/usr/local/bin/grok"],
+}
+
+
+def binary(provider: str, ps: dict | None = None) -> str | None:
+    """The provider CLI: peers.<provider>.bin, then PATH, then known install places (newest version first)."""
+    import glob
+    ps = ps or {}
+    if ps.get("bin"):
+        b = os.path.expanduser(str(ps["bin"]))
+        return b if os.access(b, os.X_OK) else None
+    if shutil.which(provider):
+        return shutil.which(provider)
+    for pat in _CANDIDATES.get(provider, []):
+        hits = sorted(glob.glob(os.path.expanduser(pat)), key=lambda h: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", h)],
+                      reverse=True)
+        for h in hits:
+            if os.access(h, os.X_OK):
+                return h
+    return None
+
 def _git_dirs(cwd: Path) -> list[str]:
     """A worktree's commits land in the main repo's .git; make it writable for the provider's sandbox."""
     try:
@@ -212,9 +240,10 @@ def _git_dirs(cwd: Path) -> list[str]:
     return [common] if common and not common.startswith(str(cwd)) else []
 
 
-def command(provider: str, model: str, prompt: str, cwd: Path, job: Path, schema: dict | None) -> list[str]:
+def command(provider: str, model: str, prompt: str, cwd: Path, job: Path, schema: dict | None,
+            exe: str | None = None) -> list[str]:
     if provider == "codex":
-        cmd = ["codex", "exec", "--skip-git-repo-check", "--ephemeral", "-s", "workspace-write", "-m", model,
+        cmd = [exe or "codex", "exec", "--skip-git-repo-check", "--ephemeral", "-s", "workspace-write", "-m", model,
                "-C", str(cwd), "-o", str(job / "answer.txt")]
         for d in _git_dirs(cwd):
             cmd += ["--add-dir", d]
@@ -223,7 +252,7 @@ def command(provider: str, model: str, prompt: str, cwd: Path, job: Path, schema
             cmd += ["--output-schema", str(job / "schema.json")]
         return cmd + [prompt]
     if provider == "grok":
-        cmd = ["grok", "-p", prompt, "--always-approve", "--output-format", "json", "-m", model, "--cwd", str(cwd)]
+        cmd = [exe or "grok", "-p", prompt, "--always-approve", "--output-format", "json", "-m", model, "--cwd", str(cwd)]
         for d in _git_dirs(cwd):
             cmd += ["--add-dir", d]
         return cmd
@@ -326,16 +355,18 @@ def _try(provider: str, spec: dict, s: dict, job: Path, errors: list[str]) -> di
     """One provider attempt; None (with a reason in errors) when it did not produce an answer."""
     if True:
         ps = s.get(provider) or {}
-        name = {"codex": "codex", "grok": "grok"}.get(provider)
-        if not name or not shutil.which(name):
+        exe = binary(provider, ps)
+        if not exe:
             errors.append(f"{provider}: CLI not installed")
+            _record(provider=provider, model=str(ps.get("model") or ""), ok=False, why="CLI not found", secs=0, usd=0,
+                    nonce=spec["nonce"])
             return None
         cap = ps.get("dailyUsdCap")
         if cap is not None and spent_today(provider) >= float(cap):
             errors.append(f"{provider}: daily cost cap ${cap} reached")
             return None
         model = str(ps.get("model") or DEFAULTS.get(provider, {}).get("model") or "")
-        cmd = command(provider, model, spec["prompt"], Path(spec["cwd"]), job, spec.get("schema"))
+        cmd = command(provider, model, spec["prompt"], Path(spec["cwd"]), job, spec.get("schema"), exe)
         t0 = time.time()
         try:
             p = subprocess.run(cmd, cwd=spec["cwd"], capture_output=True, text=True, stdin=subprocess.DEVNULL,
@@ -442,20 +473,21 @@ def cmd_check(ns: argparse.Namespace) -> int:
     for provider in s["order"]:
         ps = s.get(provider) or {}
         model = str(ps.get("model") or DEFAULTS.get(provider, {}).get("model") or "")
-        if not shutil.which(provider):
+        exe = binary(provider, ps)
+        if not exe:
             print(f"{provider}: CLI not installed")
             bad += 1
             continue
         d = STATE / "check" / provider
         d.mkdir(parents=True, exist_ok=True)
-        cmd = command(provider, model, 'Reply with ONLY this JSON: {"ok": true}', d, d, None)
+        cmd = command(provider, model, 'Reply with ONLY this JSON: {"ok": true}', d, d, None, exe)
         try:
             p = subprocess.run(cmd, cwd=d, capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
             text, usd = answer(provider, d, p.stdout)
             ok = p.returncode == 0 and isinstance(last_json(text), dict)
         except subprocess.TimeoutExpired:
             ok, usd = False, 0
-        print(f"{provider} ({model}): {'ok' if ok else 'FAILED'}" + (f", ${usd:.4f}" if usd else "")
+        print(f"{provider} ({model}) [{exe}]: {'ok' if ok else 'FAILED'}" + (f", ${usd:.4f}" if usd else "")
               + (f", spent today ${spent_today(provider):.2f}" if provider == "grok" else ""))
         bad += not ok
     return 1 if bad else 0
