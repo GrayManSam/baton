@@ -63,11 +63,13 @@ class Watch(unittest.TestCase):
     def test_relay_runs_link_their_workflow(self):
         root = Path(self.tmp.name) / "relay"
         (root / "r1").mkdir(parents=True)
-        (root / "r1" / "status.json").write_text(json.dumps({"runId": "r1", "pid": 999999999, "state": "running", "account": 4, "hops": [], "startedAt": iso(time.time())}))
+        (root / "r1" / "status.json").write_text(json.dumps({"runId": "r1", "pid": 999999999, "state": "running", "account": 4, "hops": [], "updatedAt": iso(time.time()), "startedAt": iso(time.time())}))
         log = [{"type": "system", "subtype": "init", "session_id": "s1"},
                {"type": "user", "message": {"content": [{"type": "tool_result", "content": "Workflow launched in background. Run ID: wf_5d98eae1-647\nmore"}]}}]
         (root / "r1" / "session.log").write_text("\n".join(json.dumps(x) for x in log))
         runs = watch.relay_runs(root)
+        view = watch.render(time.time(), runs, [], [], 100, watch.Paint(False))
+        self.assertIn("hand-offs 0", view)
         self.assertEqual((runs[0]["sessionId"], runs[0]["workflowId"], runs[0]["alive"]), ("s1", "wf_5d98eae1-647", False))
 
 

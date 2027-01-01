@@ -66,7 +66,7 @@ long conversation re-sends the whole context at full price.
   to write the brief and compact. Once per session per condition. This adds
   the `UserPromptSubmit` entry to `baton hooks`.
 - **F8 Other CLIs.** Antigravity (`agy`) is done in `0.0.4a`; next are
-  transcript readers and adapters for Codex, Grok Build, and GitHub Copilot.
+  transcript readers and adapters for Grok Build and GitHub Copilot. Codex support is available in the working tree.
 - **Idempotent steps.** Helpers that let a step skip work it already did on
   disk, such as an existing branch or worktree.
 - **Cost report.** Cache-write and cache-read tokens before and after each
@@ -82,7 +82,7 @@ multi-account behaviour against its current release.
 
 | Assistant | What baton would add |
 |---|---|
-| **Codex CLI** | Step checkpoints and resume rules for multi-step jobs (in `AGENTS.md`), mapped onto Codex's own session resume. |
+| **Codex CLI** | JSON review workbooks, bounded workers, checkpoints, resume commands, rollout snapshots, hooks, handoff skill and AGENTS.md rules implemented. |
 | **Antigravity (`agy`)** | **Done in `0.0.4a`:** Python `run_workflow` checkpoints, AST lint, `transcript.jsonl` snap/ready, `hooks.json` protojson hooks, `GEMINI.md` rules, and `doctor`/`resume`. |
 | **Grok Build** | Checkpoints and resume rules for long build jobs, plus handoff briefs. |
 | **GitHub Copilot CLI** | Checkpoints and resume rules for agent sessions, plus handoff briefs between accounts or seats. |

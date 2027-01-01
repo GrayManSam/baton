@@ -25,6 +25,8 @@ VARS = (
     "BATON_STATE",
     "CLAUDE_CODE_SESSION_ID",
     "ANTIGRAVITY_CONVERSATION_ID",
+    "CODEX_HOME",
+    "CODEX_THREAD_ID",
     "BATON_SLOT",
 )
 
@@ -36,6 +38,7 @@ class Env:
         self.old = {k: os.environ.get(k) for k in VARS}
         for k in VARS:
             os.environ.pop(k, None)
+        os.environ["CODEX_HOME"] = str(self.root / "codex")
         os.environ["CLAUDE_CONFIG_DIR"] = str(self.root / "claude")
         os.environ["GEMINI_CONFIG_DIR"] = str(self.root / "gemini")
         os.environ["AGY_CONFIG_DIR"] = str(self.root / "gemini" / "config")

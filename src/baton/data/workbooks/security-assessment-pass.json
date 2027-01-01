@@ -1,0 +1,32 @@
+{
+  "workflow": "codex-security-assessment-pass",
+  "steps": [
+    {
+      "label": "intake",
+      "prompt": "Scope a read-only review of the defensive policy and compliance documentation in this checkout. Prefer BATON_TASK.md for the target, constraints and acceptance criteria. Otherwise use the current diff and project documentation. If the target is ambiguous, report the missing information. Do not execute project code. Cite repository paths and line numbers where available. Report unknowns explicitly."
+    },
+    {
+      "label": "policy",
+      "prompt": "Map stated access, retention and recovery policies to documented owners. Limit review to documentation and never inspect credentials. Follow the intake scope. If blocked, explain why. Use static review only. Cite repository paths and line numbers where available. Report unknowns explicitly.",
+      "needs": [
+        "intake"
+      ]
+    },
+    {
+      "label": "assurance",
+      "prompt": "Compare documented backup and incident response procedures with available review dates and signoffs. Identify missing evidence. Do not probe systems. Follow the intake scope. If blocked, explain why. Use static review only. Cite repository paths and line numbers where available. Report unknowns explicitly.",
+      "needs": [
+        "intake"
+      ]
+    },
+    {
+      "label": "verdict",
+      "prompt": "Reconcile the two reviews against the intake criteria. Verify disputed findings against source files without executing code. Give each criterion a pass, fail or unverified verdict with evidence. Rank the next actions and state what would close each gap. Never approve a blocked or unverified review.",
+      "needs": [
+        "intake",
+        "policy",
+        "assurance"
+      ]
+    }
+  ]
+}
