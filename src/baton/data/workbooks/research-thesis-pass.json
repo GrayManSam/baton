@@ -1,0 +1,32 @@
+{
+  "workflow": "codex-research-thesis-pass",
+  "steps": [
+    {
+      "label": "intake",
+      "prompt": "Scope a read-only review of the research manuscript in this checkout. Prefer BATON_TASK.md for the target, constraints and acceptance criteria. Otherwise use the current diff and project documentation. If the target is ambiguous, report the missing information. Do not execute project code. Cite repository paths and line numbers where available. Report unknowns explicitly."
+    },
+    {
+      "label": "evidence",
+      "prompt": "Match each central claim to evidence actually available in the repository. Mark inaccessible citations unverified. Follow the intake scope. If blocked, explain why. Use static review only. Cite repository paths and line numbers where available. Report unknowns explicitly.",
+      "needs": [
+        "intake"
+      ]
+    },
+    {
+      "label": "structure",
+      "prompt": "Trace the argument from research question through methods to conclusion. Identify alternative interpretations and missing limitations. Follow the intake scope. If blocked, explain why. Use static review only. Cite repository paths and line numbers where available. Report unknowns explicitly.",
+      "needs": [
+        "intake"
+      ]
+    },
+    {
+      "label": "verdict",
+      "prompt": "Reconcile the two reviews against the intake criteria. Verify disputed findings against source files without executing code. Give each criterion a pass, fail or unverified verdict with evidence. Rank the next actions and state what would close each gap. Never approve a blocked or unverified review.",
+      "needs": [
+        "intake",
+        "evidence",
+        "structure"
+      ]
+    }
+  ]
+}

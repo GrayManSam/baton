@@ -1,0 +1,24 @@
+{
+  "workflow": "codex-agentic-systems-pass",
+  "steps": [
+    {
+      "label": "inventory",
+      "prompt": "Act as an agentic systems engineer. Inspect BATON_TASK.md if present and trace the requested workflow from user input through delegation, tools, checkpoints and final acceptance. Identify owners, trust boundaries, provider-specific assumptions and evidence paths. Use static inspection only. Do not display secrets."
+    },
+    {
+      "label": "safety",
+      "needs": ["inventory"],
+      "prompt": "Review permissions, isolation between workers, shared mutable files, untrusted tool outputs and external actions. Cite the exact configuration or code behind each claim. Separate verified controls from policy text and unknowns. Use static inspection only."
+    },
+    {
+      "label": "recovery",
+      "needs": ["inventory"],
+      "prompt": "Review concurrency limits, dependency order, cancellation, retry budgets, partial failures, checkpoint invalidation, duplicate side effects and account interruptions. Propose a deterministic failure test for each material gap. Cite files and lines. Use static inspection only."
+    },
+    {
+      "label": "verdict",
+      "needs": ["inventory", "safety", "recovery"],
+      "prompt": "Check the two reviews against source and tests without executing code. Trace one success and one interrupted run. Rank findings by impact, name the smallest corrective change and verification for each, and report which rollout decisions still require evidence. Do not infer a passing test from the presence of test code."
+    }
+  ]
+}

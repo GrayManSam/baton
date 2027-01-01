@@ -8,7 +8,7 @@ import os
 import time
 from pathlib import Path
 
-from . import agy, brief
+from . import agy, brief, codex_sessions, gemini_sessions
 
 DEFAULT_WARM_SECONDS = 3600
 DEFAULT_BUDGET = 60000
@@ -81,7 +81,7 @@ def evaluate(
     now_ts: float | None = None,
     assistant: str = "claude",
 ) -> dict:
-    """Inspect recent Claude Code and/or Antigravity transcripts and return switch-readiness metrics."""
+    """Inspect recent assistant transcripts and return switch-readiness metrics."""
     now = time.time() if now_ts is None else now_ts
 
     warm_tokens = 0
@@ -161,6 +161,46 @@ def evaluate(
                     if not just_compacted:
                         all_just_compacted = False
 
+    for name, store in (("codex", codex_sessions), ("gemini", gemini_sessions)):
+        if assistant not in (name, "all"):
+            continue
+        sessions = store.rollouts()
+        seen = set()
+        if name == "gemini":
+            sessions = sorted(sessions, key=lambda pair: pair[1], reverse=True)
+        for path, modified in sessions:
+            age = max(0.0, now - modified)
+            if newest_write_age is None or age < newest_write_age:
+                newest_write_age = age
+            busy |= age < quiet_seconds
+            if age > warm_seconds:
+                continue
+            try:
+                if name == "gemini":
+                    if not gemini_sessions.main_session(path):
+                        continue
+                    facts = gemini_sessions.parse(path)
+                    # Migrated JSON chats may coexist with a newer JSONL copy.
+                    if facts["session"] in seen:
+                        continue
+                    seen.add(facts["session"])
+                else:
+                    if codex_sessions.child(codex_sessions.metadata(path)):
+                        continue
+                    facts = codex_sessions.parse(path, brief.TAIL_BYTES)
+            except (OSError, ValueError):
+                continue
+            if facts["compact_time"] is not None:
+                c_age = max(0.0, now - facts["compact_time"])
+                if newest_compact_age is None or c_age < newest_compact_age:
+                    newest_compact_age = c_age
+            ctx = facts["context_tokens"] or 0
+            if ctx > 0:
+                warm_conversations += 1
+                warm_tokens += ctx
+                largest_context = max(largest_context, ctx)
+                all_just_compacted &= facts["compacted"]
+
     reasons: list[str] = []
     if busy:
         reasons.append("busy")
@@ -205,7 +245,7 @@ def cmd_ready(ns: argparse.Namespace) -> int:
 
 def add_parser(sub) -> None:
     p = sub.add_parser("ready", help="exit 0 when now is a cheap moment to switch accounts, 2 when busy or cache-warm")
-    p.add_argument("--assistant", choices=["claude", "agy", "all"], default="claude", help="transcript store to evaluate (default: claude)")
+    p.add_argument("--assistant", choices=["claude", "agy", "codex", "gemini", "all"], default="claude", help="transcript store to evaluate (default: claude)")
     p.add_argument("--warm-seconds", type=float, default=DEFAULT_WARM_SECONDS, help="cache TTL window in seconds (default 3600)")
     p.add_argument("--budget", type=int, default=DEFAULT_BUDGET, help="max warm context tokens for an optional switch (default 60000)")
     p.add_argument("--quiet-seconds", type=float, default=DEFAULT_QUIET_SECONDS, help="minimum seconds since last transcript write (default 20)")

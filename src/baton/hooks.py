@@ -1,4 +1,4 @@
-"""`baton hooks [--assistant claude|agy|all] [--write]`: hook settings for Claude Code or Antigravity."""
+"""`baton hooks [--assistant claude|agy|codex|all] [--write]`: hook settings for Claude Code, Codex or Antigravity."""
 from __future__ import annotations
 
 import json
@@ -6,7 +6,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import agy
+from . import agy, codex_host, gemini
 from .brief import atomic_write, claude_dir
 
 TIMEOUT = 10  # seconds; the hooks normally finish in well under one
@@ -33,10 +33,21 @@ def snippet() -> dict:
     }
 
 
+def codex_snippet() -> dict:
+    return {"hooks": {
+        "SessionStart": [_entry("baton brief hook session-start --assistant codex", "startup|clear")],
+        "Stop": [_entry("baton brief hook stop --assistant codex")],
+        "PreCompact": [_entry("baton brief hook pre-compact --assistant codex")],
+        "PostCompact": [_entry("baton brief hook post-compact --assistant codex")],
+    }}
+
+
 def _commands(groups) -> set[str]:
     out = set()
     for g in groups if isinstance(groups, list) else []:
-        for h in (g.get("hooks") if isinstance(g, dict) else None) or []:
+        if not isinstance(g, dict) or not isinstance(g.get("hooks"), list):
+            continue
+        for h in g["hooks"]:
             if isinstance(h, dict) and isinstance(h.get("command"), str):
                 out.add(h["command"].strip())
     return out
@@ -49,13 +60,13 @@ def merge(settings: dict, add: dict) -> tuple[dict, int]:
     hooks = settings.get("hooks")
     if not isinstance(hooks, dict):
         if hooks is not None:
-            raise ValueError("settings.json has a `hooks` value that is not an object")
+            raise ValueError("hook configuration has a `hooks` value that is not an object")
         hooks = settings["hooks"] = {}
     added = 0
     for event, groups in add["hooks"].items():
         have = hooks.get(event)
         if have is not None and not isinstance(have, list):
-            raise ValueError(f"settings.json hooks.{event} is not a list")
+            raise ValueError(f"hooks.{event} is not a list")
         present = _commands(have)
         for g in groups:
             if g["hooks"][0]["command"] in present:
@@ -65,9 +76,16 @@ def merge(settings: dict, add: dict) -> tuple[dict, int]:
     return settings, added
 
 
-def _write_claude_hooks() -> int:
-    add = snippet()
-    target = claude_dir() / "settings.json"
+def offload_snippet() -> dict:
+    """PreToolUse hook for `baton offload` (installed on its own with `baton offload install`)."""
+    return {"hooks": {"PreToolUse": [_entry("baton offload hook 2>/dev/null || true", "Bash")]}}  # fail open: a broken baton must never block every command
+
+
+def write_offload_hook() -> int:
+    return _write_grouped_hooks(claude_dir() / "settings.json", offload_snippet())
+
+
+def _write_grouped_hooks(target: Path, add: dict) -> int:
     settings: dict = {}
     if target.exists():
         try:
@@ -87,7 +105,7 @@ def _write_claude_hooks() -> int:
         print(f"baton hooks already in {target}")
         return 0
     if target.exists():
-        backup = target.with_name("settings.json.baton-backup")
+        backup = target.with_name(target.name + ".baton-backup")
         if not backup.exists():  # keep the first original we saw, never overwrite it
             shutil.copy2(target, backup)
             print(f"backup: {backup}")
@@ -132,23 +150,38 @@ def cmd_hooks(ns) -> int:
     if not ns.write:
         if assistant == "agy":
             print(json.dumps(agy.agy_hooks_snippet(), indent=2))
+        elif assistant == "gemini":
+            print(json.dumps(gemini.snippet(), indent=2))
+        elif assistant == "codex":
+            print(json.dumps(codex_snippet(), indent=2))
         elif assistant == "all":
-            print(json.dumps({"claude": snippet(), "agy": agy.agy_hooks_snippet()}, indent=2))
+            print(json.dumps({"claude": snippet(), "agy": agy.agy_hooks_snippet(), "codex": codex_snippet(), "gemini": gemini.snippet()}, indent=2))
         else:
             print(json.dumps(snippet(), indent=2))
         return 0
-    if assistant == "agy":
-        return _write_agy_hooks(getattr(ns, "target", None))
-    if assistant == "all":
-        rc1 = _write_claude_hooks()
-        rc2 = _write_agy_hooks(getattr(ns, "target", None))
-        return 1 if (rc1 or rc2) else 0
-    return _write_claude_hooks()
+    rc = 0
+    if assistant in ("claude", "all"):
+        rc |= _write_grouped_hooks(claude_dir() / "settings.json", snippet())
+    if assistant in ("agy", "all"):
+        rc |= _write_agy_hooks(getattr(ns, "target", None))
+    if assistant in ("gemini", "all"):
+        path = Path(ns.target) if assistant == "gemini" and ns.target else agy.gemini_dir() / "settings.json"
+        rc |= _write_grouped_hooks(path, gemini.snippet())
+    if assistant in ("codex", "all"):
+        target = codex_host.codex_dir(ns.project) / "hooks.json"
+        if assistant == "codex" and ns.target:
+            target = Path(ns.target)
+        result = _write_grouped_hooks(target, codex_snippet())
+        if not result:
+            print("Review and trust Baton hooks in Codex with /hooks.")
+        rc |= result
+    return rc
 
 
 def add_parser(sub) -> None:
-    h = sub.add_parser("hooks", help="print hook settings, or merge them into Claude settings.json / AGY hooks.json with --write")
-    h.add_argument("--assistant", choices=["claude", "agy", "all"], default="claude", help="target assistant (default: claude)")
-    h.add_argument("--target", help="optional custom hooks.json path when --assistant agy")
+    h = sub.add_parser("hooks", help="print hook settings, or merge them into Claude settings.json / AGY or Codex hooks.json with --write")
+    h.add_argument("--assistant", choices=["claude", "agy", "gemini", "codex", "all"], default="claude", help="target assistant (default: claude)")
+    h.add_argument("--target", help="optional custom hooks.json path when --assistant agy or codex")
+    h.add_argument("--project", type=Path, help="install Codex hooks under DIR/.codex")
     h.add_argument("--write", action="store_true")
     h.set_defaults(fn=cmd_hooks)

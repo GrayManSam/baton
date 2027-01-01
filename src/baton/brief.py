@@ -1,7 +1,7 @@
 """Handoff briefs: a short Markdown note a fresh session reads instead of the old transcript.
 
 Three parts:
-  snap   mechanical facts parsed from the Claude Code or Antigravity (`agy`) transcript plus git (no model tokens)
+  snap   mechanical facts parsed from the Claude Code, Codex or Antigravity (`agy`) transcript plus git (no model tokens)
   write  model-written sections from stdin, merged with the newest snap, capped and stored
   show   print the brief for the nearest project (also used by the SessionStart hook)
 
@@ -19,7 +19,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import agy, orgs
+from . import agy, codex_sessions, orgs
 
 SNAP_VERSION = 1
 DEFAULT_MAX_BYTES = 8192
@@ -145,13 +145,12 @@ def find_transcript(session: str | None = None, cwd: str | None = None, assistan
     if assistant in ("auto", "agy"):
         agy_hit = agy.find_agy_transcript(session, cwd)
 
-    if assistant == "claude":
-        return claude_hit
-    if assistant == "agy":
-        return agy_hit
-    if claude_hit and agy_hit:
-        return agy_hit if _mtime(agy_hit) > _mtime(claude_hit) else claude_hit
-    return claude_hit or agy_hit
+    codex_hit = codex_sessions.find(session, cwd) if assistant in ("auto", "codex") else None
+    gemini_hit = None
+    if assistant in ("auto", "gemini"):
+        from . import gemini_sessions
+        gemini_hit = gemini_sessions.find(session, cwd)
+    return max(filter(None, (claude_hit, agy_hit, codex_hit, gemini_hit)), key=_mtime, default=None)
 
 
 def glob_escape(s: str) -> str:
@@ -181,9 +180,18 @@ _META_NAME = re.compile(r"export const meta\s*=\s*\{[^}]*?\bname:\s*(['\"`])(.+?
 
 
 def parse_transcript(path: Path) -> dict:
-    """Return the mechanical facts in one transcript (Claude Code or Antigravity). Unknown record types are ignored."""
+    """Return the mechanical facts in one transcript (Claude Code, Codex or Antigravity). Unknown record types are ignored."""
+    if codex_sessions.metadata(path):
+        facts = codex_sessions.parse(path)
+        facts["runs"] = codex_sessions.session_runs(facts["session"], facts["cwd"])
+        return facts
     if agy.is_agy_transcript(path):
         return agy.parse_agy_transcript(path)
+    from . import gemini_sessions
+    if gemini_sessions.is_transcript(path):
+        facts = gemini_sessions.parse(path)
+        facts["runs"] = codex_sessions.session_runs(facts["session"], facts["cwd"], "gemini")
+        return facts
     files: list[str] = []
     runs: dict[str, dict] = {}  # tool_use id -> run
     run_order: list[str] = []
@@ -558,10 +566,14 @@ def cmd_snap(ns) -> int:
     if not ns.transcript:
         if assistant == "agy":
             env_session = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        elif assistant == "gemini":
+            env_session = os.environ.get("GEMINI_SESSION_ID")
+        elif assistant == "codex":
+            env_session = os.environ.get("CODEX_THREAD_ID")
         elif assistant == "claude":
             env_session = os.environ.get("CLAUDE_CODE_SESSION_ID")
         else:
-            env_session = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+            env_session = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or os.environ.get("GEMINI_SESSION_ID") or os.environ.get("CODEX_THREAD_ID")
     session = ns.session or env_session
     t = Path(ns.transcript) if ns.transcript else find_transcript(session, ns.cwd or os.getcwd(), assistant=assistant)
     if not t or not t.is_file():
@@ -584,7 +596,7 @@ def cmd_write(ns) -> int:
     session = (
         (snap or {}).get("session")
         or os.environ.get("CLAUDE_CODE_SESSION_ID")
-        or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or os.environ.get("GEMINI_SESSION_ID") or os.environ.get("CODEX_THREAD_ID")
         or "unknown"
     )
     now = now_utc()
@@ -628,7 +640,7 @@ def cmd_show(ns) -> int:
 def _is_agy_hook_payload(data: dict, assistant: str) -> bool:
     if assistant == "agy":
         return True
-    if assistant == "claude":
+    if assistant != "auto":
         return False
     return any(k in data for k in ("conversationId", "workspacePaths", "hookEventName", "transcriptPath", "artifactDirectoryPath", "invocationNum", "terminationReason"))
 
@@ -648,6 +660,8 @@ def _hook_agy(event: str, data: dict, max_age_hours: float) -> str:
     if not isinstance(cwd, str):
         return "{}"
     session = str(data.get("conversationId") or "")
+    if data.get("rootConversationId") and data["rootConversationId"] != session:
+        return "{}"
 
     if event == "session-start":
         p = find_brief(cwd)
@@ -711,7 +725,7 @@ def _hook_agy(event: str, data: dict, max_age_hours: float) -> str:
 
     if event in ("stop", "pre-compact", "post-compact"):
         tp = data.get("transcriptPath")
-        t = Path(tp) if isinstance(tp, str) and tp else find_transcript(session or None, cwd, assistant="agy")
+        t = Path(tp).expanduser() if isinstance(tp, str) and tp else find_transcript(session or None, cwd, assistant="agy")
         if t and t.is_file():
             write_snap(snapshot(t, cwd))
         return "{}"
@@ -720,18 +734,25 @@ def _hook_agy(event: str, data: dict, max_age_hours: float) -> str:
 
 
 def _hook(event: str, data: dict, max_age_hours: float, assistant: str = "auto") -> str | None:
+    if assistant == "gemini" and os.environ.get("BATON_GEMINI_WORKER") == "1":
+        return "{}"
+    if assistant == "codex" and os.environ.get("BATON_CODEX_WORKER") == "1":
+        return None
     if _is_agy_hook_payload(data, assistant):
         return _hook_agy(event, data, max_age_hours)
     cwd = data.get("cwd") or os.getcwd()
     if not isinstance(cwd, str):
         return None
     session = data.get("session_id") or ""
-    if event in ("session-start", "stop", "prompt"):
+    if event == "prompt" and assistant not in ("auto", "claude"):
+        return None
+    if event in ("session-start", "stop", "prompt") and assistant in ("auto", "claude"):
+        # Organizations are a Claude account concept: Codex and Gemini sessions are not logged.
         prev, changed = orgs.observe(state_dir(), session, orgs.current_org(), now_utc())
         if event == "prompt":
             return _prompt_notice(session, cwd, prev, changed)
     if event == "session-start":
-        if data.get("source") not in ("startup", "clear"):
+        if data.get("source") not in (("startup", "clear", "resume") if assistant == "gemini" else ("startup", "clear")):
             return None
         p = find_brief(cwd)
         if not p:
@@ -741,10 +762,15 @@ def _hook(event: str, data: dict, max_age_hours: float, assistant: str = "auto")
             return None
         if (now_utc() - b["written"]).total_seconds() > max_age_hours * 3600:
             return None
+        if assistant == "gemini":
+            return json.dumps({"hookSpecificOutput": {"additionalContext": as_prompt(b["body"])}})
         return json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": as_prompt(b["body"])}})
     if event in ("stop", "pre-compact", "post-compact"):
         tp = data.get("transcript_path")
-        t = Path(tp) if tp else find_transcript(session or None, cwd, assistant="claude")
+        t = Path(tp).expanduser() if tp else None
+        if t is None or not t.is_file():
+            host = assistant if assistant in ("codex", "gemini") else "claude"
+            t = find_transcript(session or None, cwd, assistant=host)
         if t and t.is_file():
             write_snap(snapshot(t, cwd))
         return None
@@ -770,14 +796,16 @@ def cmd_hook(ns) -> int:
     try:
         data = json.loads(sys.stdin.read() or "null")
         if not isinstance(data, dict):
-            if assistant == "agy":
+            if assistant in ("agy", "gemini"):
                 sys.stdout.write("{}\n")
             return 0
         out = _hook(ns.event, data, ns.max_age_hours, assistant=assistant)
+        if assistant == "gemini" and not out:
+            out = "{}"
         if out:
             sys.stdout.write(out + "\n")
     except BaseException:  # noqa: BLE001 - a hook must never block a session
-        if assistant == "agy":
+        if assistant in ("agy", "gemini"):
             with suppress_io_error():
                 sys.stdout.write("{}\n")
     return 0
@@ -798,7 +826,7 @@ def add_parser(sub) -> None:
     s.add_argument("--transcript")
     s.add_argument("--session")
     s.add_argument("--cwd")
-    s.add_argument("--assistant", choices=["auto", "claude", "agy"], default="auto", help="which assistant's transcript store to search")
+    s.add_argument("--assistant", choices=["auto", "claude", "agy", "gemini", "codex"], default="auto", help="which assistant's transcript store to search")
     s.add_argument("--json", action="store_true", help="print the snapshot")
     s.set_defaults(fn=cmd_snap)
     w = bs.add_parser("write", help="merge sections from stdin with the newest snapshot into latest.md")
@@ -809,8 +837,8 @@ def add_parser(sub) -> None:
     sh.add_argument("--cwd")
     sh.add_argument("--format", choices=["md", "prompt", "json"], default="md")
     sh.set_defaults(fn=cmd_show)
-    h = bs.add_parser("hook", help="Claude Code or Antigravity hook entry point; reads hook JSON on stdin")
+    h = bs.add_parser("hook", help="Claude Code, Codex or Antigravity hook entry point; reads hook JSON on stdin")
     h.add_argument("event", choices=["session-start", "stop", "prompt", "pre-compact", "post-compact", "pre-invocation"])
-    h.add_argument("--assistant", choices=["auto", "claude", "agy"], default="auto", help="hook protocol (auto-detected from payload keys)")
+    h.add_argument("--assistant", choices=["auto", "claude", "agy", "gemini", "codex"], default="auto", help="hook protocol (auto-detected from payload keys)")
     h.add_argument("--max-age-hours", type=float, default=MAX_AGE_HOURS)
     h.set_defaults(fn=cmd_hook)

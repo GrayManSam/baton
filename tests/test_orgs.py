@@ -102,6 +102,17 @@ class PromptHookTest(OrgBase):
         self.sign_in(ORG_A)
         self.assertIn("bbbbbbbb to aaaaaaaa", self.hook("prompt", {"session_id": "s1", "cwd": str(cwd)})[1])
 
+    def test_codex_and_gemini_sessions_are_not_logged(self):
+        cwd = self.project()
+        self.sign_in(ORG_A)
+        for a in ("codex", "gemini"):
+            run_cli(["brief", "hook", "stop", "--assistant", a], stdin=json.dumps({"session_id": "p-" + a, "cwd": str(cwd)}))
+            code, out, err = run_cli(["brief", "hook", "prompt", "--assistant", a],
+                                     stdin=json.dumps({"session_id": "p-" + a, "cwd": str(cwd)}))
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn(out.strip(), ("", "{}"), "no notice for another assistant (Gemini hooks always answer {})")
+        self.assertFalse((brief.state_dir() / "orgs").exists())
+
     def test_unreadable_account_is_silent(self):
         self.assertEqual(self.hook("prompt", {"session_id": "s1", "cwd": str(self.project())}), (0, "", ""))
 

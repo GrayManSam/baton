@@ -424,14 +424,14 @@ def _session_env() -> dict[str, str]:
 def _launch(n: int, prompt: str, cwd: Path, log_path: Path, cswap: str, script_dir: Path | None = None,
             model: str | None = None) -> subprocess.Popen:
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    log = open(log_path, "ab")
-    return subprocess.Popen(
-        # The Workflow tool only loads scripts from the working directory or an added one.
-        [cswap, "run", str(n), "--require-session", "--", "-p", prompt, "--output-format", "stream-json", "--verbose",
-         *(["--add-dir", str(script_dir)] if script_dir else []), *(["--model", model] if model else [])],
-        cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-        env=_session_env(),
-    )
+    with log_path.open("ab") as log:
+        return subprocess.Popen(
+            # The Workflow tool only loads scripts from the working directory or an added one.
+            [cswap, "run", str(n), "--require-session", "--", "-p", prompt, "--output-format", "stream-json", "--verbose",
+             *(["--add-dir", str(script_dir)] if script_dir else []), *(["--model", model] if model else [])],
+            cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+            env=_session_env(),
+        )
 
 
 def _stop(proc: subprocess.Popen, grace: float = 20.0) -> None:
