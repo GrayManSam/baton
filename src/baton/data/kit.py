@@ -1,4 +1,4 @@
-# ── baton kit v0.0.4a (agy) ─────────────────────────────────────────────────
+# ── baton kit v0.0.8a (agy) ─────────────────────────────────────────────────
 # Lets an Antigravity (`agy`) `run_workflow` Python script survive quota limits,
 # account switches, and session restarts.
 # https://github.com/GrayManSam/baton
@@ -31,7 +31,7 @@
 # ─────────────────────────────────────────────────────────────────────────────
 import asyncio as _baton_asyncio
 import datetime as _baton_dt
-import glob as _baton_glob
+import tempfile as _baton_tempfile
 import json as _baton_json
 import os as _baton_os
 import re as _baton_re
@@ -42,12 +42,15 @@ except NameError:
     _BATON_ARGS = {}
 
 BATON_RUN_ID = _baton_re.sub(r"[^A-Za-z0-9._-]", "-", str(_BATON_ARGS.get("runId") or "")) if _BATON_ARGS.get("runId") else ""
+if BATON_RUN_ID in (".", ".."):
+    raise ValueError("baton: invalid runId")
 BATON_RUN_ROOT = str(_BATON_ARGS.get("runRoot") or "__BATON_RUN_ROOT__")
 BATON_NAME = "__BATON_NAME__"
 RUN_DIR = str(_BATON_ARGS.get("runDir") or (f"{BATON_RUN_ROOT}/{BATON_NAME}/{BATON_RUN_ID}" if BATON_RUN_ID else ""))
 
 BATON_REFUSAL = _baton_re.compile(
     r"hit your (?:5-hour|weekly|usage|[a-z0-9 -]*) limit|individual quota reached|"
+    r"^(?:error:\s*)?(?:http(?:/\d(?:\.\d)?)?\s+429\b|429 too many requests|quota exceeded|rate limit exceeded|usage limit reached)|"
     r"resource_exhausted|belongs to another account|nothing was sent|"
     r"can't continue on your current sign-in|stored_login_refused|please upgrade your subscription",
     _baton_re.I,
@@ -55,7 +58,7 @@ BATON_REFUSAL = _baton_re.compile(
 BATON_SETUP_ERR = _baton_re.compile(
     r"not a git repository|failed to resolve base branch|worktree.*already (?:exists|checked out|registered)|"
     r"already checked out at|unsatisfiable|invalid schema|schema is required|"
-    r"invalid workspace|workspace must be|unknown agent type",
+    r"invalid workspace|workspace must be|unknown agent type|invalid model|unknown model|unsupported model",
     _baton_re.I,
 )
 BATON_MAX_RESULT = 8000
@@ -97,6 +100,30 @@ def _baton_resume_error(label, reason):
     )
 
 
+def _baton_write(path, record):
+    with _baton_tempfile.NamedTemporaryFile(
+        mode="w", dir=RUN_DIR, encoding="utf-8", delete=False,
+    ) as fh:
+        try:
+            _baton_json.dump(record, fh, allow_nan=False)
+            fh.flush()
+            _baton_os.fsync(fh.fileno())
+        except BaseException:
+            _baton_os.unlink(fh.name)
+            raise
+    try:
+        _baton_os.replace(fh.name, path)
+    except BaseException:
+        _baton_os.unlink(fh.name)
+        raise
+
+
+def _baton_valid(value):
+    if isinstance(value, str):
+        return bool(value.strip()) and not BATON_REFUSAL.search(value.strip()[:400])
+    return value is not None
+
+
 def _baton_load_ledger():
     global _BATON_LEDGER
     if _BATON_LEDGER is not None:
@@ -105,51 +132,67 @@ def _baton_load_ledger():
     if not RUN_DIR:
         _BATON_LEDGER = ledger
         return ledger
-    _baton_os.makedirs(RUN_DIR, exist_ok=True)
+    _baton_os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
     meta_path = _baton_os.path.join(RUN_DIR, "_run.json")
-    if not _baton_os.path.exists(meta_path):
-        args_hash = baton_hash(_baton_json.dumps(_BATON_ARGS, sort_keys=True, default=str))
+    expected = {
+        "workflow": BATON_NAME,
+        "runId": BATON_RUN_ID,
+        "assistant": "agy",
+        "argsHash": baton_hash(_baton_json.dumps(_BATON_ARGS, sort_keys=True, default=str)),
+    }
+    cwd = _baton_os.getcwd()
+    if _baton_os.path.exists(meta_path):
+        try:
+            with open(meta_path, encoding="utf-8") as fh:
+                meta = _baton_json.load(fh)
+        except (OSError, ValueError) as exc:
+            raise RuntimeError("baton: unreadable run metadata. Choose a new runId") from exc
+        if (not isinstance(meta, dict) or meta.get("cwd", cwd) != cwd
+                or any(meta.get(k) != v for k, v in expected.items())):
+            raise RuntimeError("baton: different workspace, workflow, assistant or arguments. Choose a new runId")
+    else:
+        if any(name.endswith(".json") for name in _baton_os.listdir(RUN_DIR)):
+            raise RuntimeError("baton: checkpoints without metadata. Choose a new runId")
         started = _baton_dt.datetime.now(_baton_dt.timezone.utc).isoformat(timespec="seconds")
-        tmp = f"{meta_path}.tmp.{_baton_os.getpid()}"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            _baton_json.dump(
-                {
-                    "workflow": BATON_NAME,
-                    "runId": BATON_RUN_ID,
-                    "assistant": "agy",
-                    "argsHash": args_hash,
-                    "startedAt": started,
-                },
-                fh,
-            )
-        _baton_os.replace(tmp, meta_path)
-    for p in sorted(_baton_glob.glob(_baton_os.path.join(RUN_DIR, "*.json"))):
-        base = _baton_os.path.basename(p)
-        if base.startswith("_"):
+        _baton_write(meta_path, dict(expected, startedAt=started, cwd=cwd))
+    for base in _baton_os.listdir(RUN_DIR):
+        if base.startswith("_") or not base.endswith(".json"):
+            continue
+        p = _baton_os.path.join(RUN_DIR, base)
+        if _baton_os.path.islink(p) or not _baton_os.path.isfile(p):
             continue
         try:
             with open(p, encoding="utf-8") as fh:
                 v = _baton_json.load(fh)
-        except Exception:
+        except (OSError, ValueError):
             continue
-        if isinstance(v, dict) and "value" in v:
+        if isinstance(v, dict) and _baton_valid(v.get("value")):
             ledger[base[:-5]] = v["value"]
     _BATON_LEDGER = ledger
     _baton_log(f"baton: run {BATON_RUN_ID}, {len(ledger)} checkpoint(s) in {RUN_DIR}")
     return ledger
 
 
+def _baton_status(status):
+    if RUN_DIR:
+        path = _baton_os.path.join(RUN_DIR, "_run.json")
+        with open(path, encoding="utf-8") as fh:
+            meta = _baton_json.load(fh)
+        if meta.get("status") != status:
+            _baton_write(path, dict(meta, status=status))
+
+
+def baton_complete():
+    """Mark an explicitly successful workflow after all its steps have finished."""
+    _baton_load_ledger()
+    _baton_status("completed")
+
+
 def _baton_save_checkpoint(key, value):
     if not RUN_DIR:
         return
-    _baton_os.makedirs(RUN_DIR, exist_ok=True)
     dst = _baton_os.path.join(RUN_DIR, f"{key}.json")
-    tmp = f"{dst}.tmp.{_baton_os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        _baton_json.dump({"value": value}, fh)
-        fh.flush()
-        _baton_os.fsync(fh.fileno())
-    _baton_os.replace(tmp, dst)
+    _baton_write(dst, {"value": value})
     if _BATON_LEDGER is not None:
         _BATON_LEDGER[key] = value
 
@@ -181,6 +224,7 @@ async def _baton_exec_turn(name, key, schema_obj, max_chars, invoke_coro_fn):
     if key in ledger:
         _baton_log(f"baton: {name} finished in an earlier session, reusing its checkpoint")
         return ledger[key]
+    _baton_status("running")
     last_reason = "failed twice"
     for attempt in (1, 2):
         try:
@@ -189,21 +233,23 @@ async def _baton_exec_turn(name, key, schema_obj, max_chars, invoke_coro_fn):
             msg = str(exc)
             _baton_log(f"baton: {name} raised an error (attempt {attempt}/2): {msg}")
             if BATON_SETUP_ERR.search(msg):
+                _baton_status("failed")
                 raise _baton_resume_error(name, f"failed on setup ({msg})") from exc
             if BATON_REFUSAL.search(msg):
                 last_reason = f"hit quota or account limit ({msg})"
             else:
                 last_reason = f"failed twice (last error: {msg})"
             continue
-        refused = isinstance(r, str) and bool(BATON_REFUSAL.search(r[:400]))
-        if r is not None and not refused:
+        if _baton_valid(r):
             _baton_save_checkpoint(key, r)
             _baton_check_size(name, r, max_chars)
             return r
+        last_reason = "failed twice (empty response or limit notice)"
         _baton_log(
             f"baton: {name} returned nothing or a limit notice (attempt {attempt}/2); "
             "an account switch or quota limit is the usual cause"
         )
+    _baton_status("failed")
     raise _baton_resume_error(name, last_reason)
 
 
@@ -276,10 +322,14 @@ class _BatonStepHandle:
             sig = f"{self._prompt or ''}\n--turn:{t_num}--\n{prior_sig}\n{turn_prompt}"
             key = _baton_next_key(turn_title, sig, eff_schema)
             name = turn_title
-            raw_turn_num = 0
+            invoked = False
 
             async def _invoke():
-                nonlocal raw_turn_num
+                nonlocal invoked
+                # A failed handle may belong to an interrupted conversation.
+                if invoked:
+                    self._raw_agent = None
+                invoked = True
                 if self._raw_agent is None:
                     standing = self._prompt or ""
                     if self._history:
@@ -293,20 +343,22 @@ class _BatonStepHandle:
                         standing or None,
                         **self._agent_kwargs(include_schema=(self._schema is not None)),
                     )
-                raw_turn_num += 1
                 res = await self._raw_agent(turn_prompt, eff_schema)
                 self.conversation_id = getattr(self._raw_agent, "conversation_id", None)
                 return res
 
             val = await _baton_exec_turn(name, key, eff_schema, eff_max, _invoke)
+            if not invoked:
+                # A cached intermediate turn was absent from the live conversation.
+                self._raw_agent = None
             self._history.append((turn_prompt, val))
             return val
 
         return _run_turn()
 
 
-def step(prompt=None, schema=None, *, role=None, label=None, type_name="self",
-         workspace="inherit", model=None, max_result_chars=None, **extra):
+def step(prompt=None, schema=None, role=None, type_name="self", workspace="inherit",
+         model=None, *, label=None, max_result_chars=None, **extra):
     return _BatonStepHandle(
         prompt,
         schema,

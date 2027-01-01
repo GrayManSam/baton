@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`baton offload`.** Runs heavy commands (builds, test suites, headless browsers, renders, firmware builds) on another machine over ssh and copies results back; falls back to local when that machine is down. `baton offload install` adds a PreToolUse hook that declines heavy local Bash calls and names the offloaded command, so agents stop loading the laptop.
+- Add Gemini CLI plan-mode workers, JSON and JSONL snapshots, hooks and recovery. Add eleven Antigravity dynamic review workflows and validate checkpoint ownership and arguments. The `all` selector includes Gemini CLI.
+
+- Add Codex workbooks, bounded read-only swarms, checkpoint recovery, rollout snapshots, handoff rules and hooks. The `all` assistant selector now includes Codex.
 - **Reserved accounts.** `weeklyCaps` in `~/.config/baton/relay.json` caps how much of an account's weekly limit relays may use, so it stays free for the owner's chats. A capped account is left at its cap even when no other account can take the run.
 - **Relays use more of each account.** A session past its hand-off mark keeps going while no other account can take the run, up to 99 %, instead of stopping and leaving the run idle. New defaults: start below 85 % of the 5-hour window (was 75), hand off at 95 % (was 90), weekly cap 98 % (was 95).
 - **cswap 1.6 support.** `baton relay` never starts a run on an account cswap cannot measure (`usage: null` with a `usageStatus` such as `token_expired`): read as 0 %, it looked like the account with the most headroom. A running session is not handed off while its reading is missing. If `cswap list` fails for a moment (cswap reinstalled or upgraded), a waiting relay retries instead of exiting. `baton watch` marks an unmeasured account.

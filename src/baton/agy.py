@@ -54,6 +54,11 @@ def kit_py_text() -> str:
     return resources.files("baton").joinpath("data/kit.py").read_text(encoding="utf-8")
 
 
+def kit_for_root(root: Path) -> str:
+    """Embed a run directory as a Python literal, even when it contains quotes."""
+    return kit_py_text().replace('"__BATON_RUN_ROOT__"', repr(str(root)))
+
+
 def rules_agy_text() -> str:
     return resources.files("baton").joinpath("data/rules_agy.md").read_text(encoding="utf-8")
 
@@ -207,20 +212,28 @@ def _rewrite_py_calls(body: str) -> tuple[str, int]:
 def inject_py(src: str, kit: str, file_path: Path | None = None) -> tuple[str, int]:
     """Insert or refresh the Python baton kit in an Antigravity workflow script."""
     wf_name = _extract_py_workflow_name(src, file_path)
-    if PY_START in src and PY_END in src:
-        i = src.index(PY_START)
-        end_pos = src.index(PY_END)
-        nl = src.find("\n", end_pos)
-        j = nl + 1 if nl != -1 else len(src)
-        prefix = src[:i].rstrip("\n")
-        suffix = src[j:].lstrip("\n")
+    # Match only real unindented marker comments, never text in a string.
+    try:
+        markers = [t for t in tokenize.generate_tokens(io.StringIO(src).readline)
+                   if t.type == tokenize.COMMENT and t.start[1] == 0
+                   and t.string.startswith((PY_START, PY_END))]
+    except (tokenize.TokenError, SyntaxError) as exc:
+        raise ValueError(f"invalid Python syntax: {exc}") from exc
+    if markers:
+        if len(markers) != 2 or not markers[0].string.startswith(PY_START) or not markers[1].string.startswith(PY_END):
+            raise ValueError("incomplete or duplicate Python baton kit markers")
+        lines = src.splitlines(keepends=True)
+        prefix = "".join(lines[:markers[0].start[0] - 1]).rstrip("\n")
+        suffix = "".join(lines[markers[1].start[0]:]).lstrip("\n")
         src = (prefix + "\n\n" + suffix) if prefix else suffix
 
     cut = _insertion_line_offset(src)
     header = src[:cut]
     rest = src[cut:]
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "-", wf_name)
-    kit_filled = kit.replace("__BATON_NAME__", safe_name).rstrip()
+    if safe_name in ("", ".", ".."):
+        raise ValueError("invalid Antigravity workflow name")
+    kit_filled = kit.replace('BATON_NAME = "__BATON_NAME__"', f'BATON_NAME = "{safe_name}"').rstrip()
     rewritten_body, n_steps = _rewrite_py_calls(rest)
 
     parts = []
@@ -235,6 +248,10 @@ def inject_py(src: str, kit: str, file_path: Path | None = None) -> tuple[str, i
     out = "\n\n".join(p for p in parts if p)
     if not out.endswith("\n"):
         out += "\n"
+    try:
+        compile(out, "<baton workflow>", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+    except SyntaxError as exc:
+        raise ValueError(f"invalid Python workflow after injection: {exc}") from exc
     return out, n_steps
 
 
@@ -689,7 +706,8 @@ def _diagnose_agy_causes(script_text: str, log_text: str, baton_run_id: str | No
     causes: list[str] = []
     low = log_text.lower()
     if "resource_exhausted" in low or "http 429" in low or "individual quota reached" in low:
-        causes.append("quota-exhausted: Antigravity returned RESOURCE_EXHAUSTED (HTTP 429) mid-workflow; switch account or wait for reset, then re-run with the same Args.runId")
+        action = "resume with the same Args.runId" if baton_run_id else "inspect partial work before restarting"
+        causes.append(f"quota-exhausted: wait for access to return, then {action}")
     if "without calling finish" in low or "did not call finish" in low:
         causes.append("missing-finish-call: a workflow agent exited without calling its `finish` tool")
     if "not a git repository" in low:
@@ -701,11 +719,11 @@ def _diagnose_agy_causes(script_text: str, log_text: str, baton_run_id: str | No
     return causes
 
 
-def scan_agy_workflows(run_root: Path, limit: int = 30) -> list[dict]:
+def scan_agy_workflows(run_root: Path, limit: int = 30, cwd: str | None = None) -> list[dict]:
     """Scan Antigravity transcripts and task logs for `run_workflow` invocations and correlate with checkpoints."""
     records: list[dict] = []
     transcripts: list[Path] = []
-    _, depth_map = _conversation_workspaces()
+    workspaces, depth_map = _conversation_workspaces()
     for app_dir in agy_app_dirs():
         brain = app_dir / "brain"
         if not brain.is_dir():
@@ -713,6 +731,8 @@ def scan_agy_workflows(run_root: Path, limit: int = 30) -> list[dict]:
         for tp in brain.glob("*/.system_generated/logs/transcript.jsonl"):
             cid = tp.parent.parent.parent.name
             if depth_map.get(cid, 0) > 0:
+                continue
+            if cwd and workspaces.get(cid) and Path(workspaces[cid]).resolve() != Path(cwd).resolve():
                 continue
             transcripts.append(tp)
 
@@ -847,7 +867,15 @@ def scan_agy_workflows(run_root: Path, limit: int = 30) -> list[dict]:
                 safe_name = re.sub(r"[^A-Za-z0-9._-]", "-", rec["workflow"])
                 rdir = run_root / safe_name / safe_id
                 rec["runDir"] = str(rdir)
-                if rdir.is_dir():
+                if rdir.is_dir() and safe_id not in (".", "..") and safe_name not in (".", ".."):
+                    try:
+                        state = json.loads((rdir / "_run.json").read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        state = {}
+                    if (isinstance(state, dict) and state.get("assistant") == "agy"
+                            and state.get("workflow") == safe_name and state.get("runId") == safe_id
+                            and state.get("status") == "completed"):
+                        rec["status"] = "completed"
                     rec["checkpoints"] = len([f for f in rdir.glob("*.json") if not f.name.startswith("_")])
 
             rec["causes"] = _diagnose_agy_causes(script_txt, log_txt + "\n" + str(rec.get("error") or ""), rec["batonRunId"])

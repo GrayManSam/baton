@@ -295,7 +295,7 @@ def render(now: float, runs: list[dict], journals: list[dict], accounts: list[di
             line += f"account #{r['account']}   " + p(f"usage unknown ({a.get('usageStatus') or 'no reading'})", "yellow") + "   "
         elif r.get("account"):
             line += f"account #{r['account']}   5h {_bar(pct(a, 'fiveHour'), 10, p)}   week {pct(a, 'sevenDay'):.0f}%   "
-        line += p(f"hand-offs {max(0, len(r.get('hops', [])) - 1)}   up {_dur(now - (_ts(r.get('startedAt')) or now))}", "dim")
+        line += p(f"hand-offs {max(0, len(r.get('hops') or []) - 1)}   up {_dur(now - (_ts(r.get('startedAt')) or now))}", "dim")
         out.append(line)
         j = next((x for x in journals if r.get("workflowId") and f"/{r['workflowId']}/" in x["path"]), None)
         if j:
@@ -359,6 +359,49 @@ def _steps(j: dict, now: float, width: int, p: Paint, frame: int, recent: int, l
 
 # ── CLI ─────────────────────────────────────────────────────────────────────
 
+def codex_frame(root: Path, show_all: bool = False, assistant: str = "codex") -> str:
+    """Report durable progress without reading worker prompts or answers."""
+    from .swarm import active
+
+    rows = []
+    for path in root.glob("*/*/_run.json"):
+        folder = path.parent
+        try:
+            meta = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(meta, dict) or meta.get("assistant") != assistant:
+                continue
+            state = meta.get("status")
+            if state == "completed" and not show_all:
+                continue
+            if state == "running" and not active(folder):
+                state = "interrupted"
+            if state not in ("running", "interrupted", "waiting", "failed", "completed"):
+                state = "unknown"
+            count = sum(1 for f in folder.glob("*.json") if not f.name.startswith("_"))
+            total = meta.get("stepCount")
+            progress = f"{count}/{total}" if isinstance(total, int) else str(count)
+            mode = "dynamic" if assistant == "agy" else "relay" if meta.get("relay") else "direct"
+            name = ascii(folder.parent.name + "/" + folder.name)[1:-1]
+            drafts = sum(1 for _ in folder.glob("_draft-*.json")) if state == "waiting" else 0
+            review = f"  {drafts} awaiting review" if drafts else ""
+            rows.append((path.stat().st_mtime, f"  {name}  {mode}  {state}  {progress} checkpoints{review}"))
+        except (ValueError, OSError):
+            continue
+    return "\n".join([f"{assistant.title()} workbooks", *(line for _, line in sorted(rows, reverse=True))]) if rows else ""
+
+
+def workbooks(show_all: bool, assistant: str) -> tuple[bool, str]:
+    """Codex, Gemini and Antigravity workbook panels. Returns (only these panels are wanted, their text)."""
+    from .cli import run_root
+
+    wanted = ["codex", "gemini", "agy"] if assistant == "all" else [assistant] if assistant in ("codex", "gemini", "agy") else []
+    names = {"codex": "Codex", "gemini": "Gemini", "agy": "Antigravity"}
+    parts = [codex_frame(run_root(), show_all, a) for a in wanted]
+    if assistant in names:
+        return True, parts[0] or f"No active {names[assistant]} workbooks."
+    return False, "\n".join(filter(None, parts))
+
+
 def collect(projects: Path, active: float) -> tuple[list[dict], list[dict]]:
     """Relayed runs and recently changed workflow journals."""
     runs = relay_runs()
@@ -372,9 +415,13 @@ def collect(projects: Path, active: float) -> tuple[list[dict], list[dict]]:
 
 
 def frame_text(projects: Path, usage: Usage, width: int, p: Paint, frame: int, recent: int, active: float,
-               show_all: bool = False) -> str:
+               show_all: bool = False, assistant: str = "all") -> str:
+    only, books = workbooks(show_all, assistant)
+    if only:
+        return books
     runs, journals = collect(projects, active)
-    return render(time.time(), runs, journals, usage.get(), width, p, frame, recent, show_all)
+    legacy = render(time.time(), runs, journals, usage.get(), width, p, frame, recent, show_all)
+    return "\n".join(filter(None, (legacy, books)))
 
 
 _SGR = re.compile(r"\033\[[0-9;?]*[A-Za-z]")
@@ -423,7 +470,7 @@ def cmd_watch(ns: argparse.Namespace) -> int:
     p = Paint(colour)
     if ns.once:
         usage = Usage(ns.cswap)
-        print(frame_text(projects, usage, shutil.get_terminal_size((120, 40)).columns, p, 0, ns.recent, ns.active_minutes, ns.all))
+        print(frame_text(projects, usage, shutil.get_terminal_size((120, 40)).columns, p, 0, ns.recent, ns.active_minutes, ns.all, ns.assistant))
         return 0
     usage = Usage(ns.cswap).start()
     resized = [True]
@@ -433,6 +480,7 @@ def cmd_watch(ns: argparse.Namespace) -> int:
     runs: list[dict] = []
     journals: list[dict] = []
     data_at = 0.0
+    books_only, books = False, ""
     try:
         # Alternate screen, hidden cursor, no line wrap. The data is read once a second (unchanged files cost one
         # stat); the screen is redrawn ns.fps times a second from it, so spinners and timers move smoothly and
@@ -442,12 +490,18 @@ def cmd_watch(ns: argparse.Namespace) -> int:
         while True:
             now = time.time()
             if now - data_at >= ns.interval:
-                runs, journals = collect(projects, ns.active_minutes)
+                books_only, books = workbooks(ns.all, ns.assistant)
+                if not books_only:
+                    runs, journals = collect(projects, ns.active_minutes)
                 data_at = now
             full = resized[0]
             resized[0] = False
             size = shutil.get_terminal_size((120, 40))
-            text = render(now, runs, journals, usage.get(), size.columns, p, int(now * 10), ns.recent, ns.all)
+            if books_only:
+                text = books
+            else:
+                text = render(now, runs, journals, usage.get(), size.columns, p, int(now * 10), ns.recent, ns.all)
+                text = "\n".join(filter(None, (text, books)))
             rows = frame_rows(text, size.columns, size.lines)
             out = draw_diff(prev, rows, full)
             if out:
@@ -468,6 +522,7 @@ def cmd_watch(ns: argparse.Namespace) -> int:
 
 def add_parser(sub) -> None:
     p = sub.add_parser("watch", help="live view of every running workflow (relayed or not): steps, agents, accounts and usage")
+    p.add_argument("--assistant", choices=["claude", "codex", "gemini", "agy", "all"], default="all")
     p.add_argument("--once", action="store_true", help="print one frame and exit")
     p.add_argument("--interval", type=float, default=1.0, help="seconds between reads of the logs (default 1)")
     p.add_argument("--fps", type=float, default=10.0, help="redraws a second; the spinner has 10 steps a second, so more only costs CPU (default 10)")

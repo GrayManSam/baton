@@ -6,9 +6,10 @@ import json
 import os
 import re
 import subprocess
+import shlex
 from pathlib import Path
 
-from . import agy, brief
+from . import agy, brief, codex_host, gemini, swarm
 
 _WF_WT_NAME = re.compile(r"^(wf_[A-Za-z0-9_-]+)-\d+$")
 
@@ -364,7 +365,9 @@ def _resume_calls_for_record(rec: dict, repo_hint: str | None) -> dict:
         sp = rec.get("scriptPath") or f"<path to {rec['workflow']}.py>"
         baton_id = rec.get("batonRunId") or "pick-a-run-id"
         call = f'run_workflow(ScriptPath={json.dumps(sp)}, Description={json.dumps("Resume " + rec["workflow"])}, Args={{"runId": {json.dumps(baton_id)}}})'
-        conv_hint = f"agy --conversation={rec['session']}" if rec.get("session") else None
+        if not rec.get("batonRunId") and not rec.get("checkpoints"):
+            call = "No checkpoint or run ID. Reopen the original conversation and review partial work before restarting."
+        conv_hint = shlex.join(["agy", "--conversation=" + str(rec["session"])]) if rec.get("session") else None
         return {
             "cdHint": f"cd {repo_hint}" if repo_hint else "",
             "sameSession": conv_hint,
@@ -393,7 +396,7 @@ def find_interrupted_runs(cwd: str, assistant: str = "claude") -> list[dict]:
     if assistant in ("claude", "all"):
         wf_records.extend(scan_claude_workflows())
     if assistant in ("agy", "all"):
-        wf_records.extend(agy.scan_agy_workflows(run_root()))
+        wf_records.extend(agy.scan_agy_workflows(run_root(), cwd=cwd))
     active_ids = {r["wfRunId"] for r in wf_records if r.get("wfRunId") and "running" in r["status"]}
     git_info = inspect_git_worktrees(cwd, active_ids)
     repo_hint = git_info["repo"]
@@ -437,8 +440,6 @@ def find_interrupted_runs(cwd: str, assistant: str = "claude") -> list[dict]:
                 if key in seen_baton:
                     continue
                 cks = _checkpoints(rdir)
-                if not cks:
-                    continue
                 run_meta: dict = {}
                 meta_file = rdir / "_run.json"
                 if meta_file.is_file():
@@ -446,14 +447,32 @@ def find_interrupted_runs(cwd: str, assistant: str = "claude") -> list[dict]:
                         run_meta = json.loads(meta_file.read_text(encoding="utf-8"))
                     except (OSError, ValueError):
                         run_meta = {}
-                rec_assistant = str(run_meta.get("assistant") or "claude")
-                if assistant == "claude" and rec_assistant == "agy":
+                if not isinstance(run_meta, dict):
                     continue
-                if assistant == "agy" and rec_assistant != "agy":
+                rec_assistant = str(run_meta.get("assistant") or "claude")
+                if assistant not in ("all", rec_assistant):
+                    continue
+                if rec_assistant == "agy" and (run_meta.get("status") == "completed" or run_meta.get("cwd") not in (None, str(Path(cwd).resolve()))):
+                    continue
+                if rec_assistant == "agy" and swarm.active(rdir):
+                    continue
+                if not cks and rec_assistant not in ("gemini", "codex") and not (rec_assistant == "agy" and run_meta.get("status") in ("failed", "running")):
                     continue
 
                 sp = None
-                if rec_assistant == "agy":
+                cd_hint = f"cd {repo_hint}" if repo_hint else ""
+                if rec_assistant in ("gemini", "codex"):
+                    if run_meta.get("status") == "completed" or swarm.active(rdir):
+                        continue
+                    sp = run_meta.get("workbook")
+                    location = run_meta.get("cwd")
+                    if location and location != str(Path(cwd).resolve()):
+                        continue
+                    cd_hint = "cd -- " + shlex.quote(location) if location else ""
+                    new_call = swarm.resume_command(run_meta, rdir.name)
+                elif rec_assistant == "agy":
+                    if run_meta.get("cwd"):
+                        cd_hint = "cd -- " + shlex.quote(str(run_meta["cwd"]))
                     py_marker = f'BATON_NAME = "{wdir.name}"'
                     wf_py_dir = agy.agy_config_dir() / "workflows"
                     if wf_py_dir.is_dir():
@@ -480,10 +499,11 @@ def find_interrupted_runs(cwd: str, assistant: str = "claude") -> list[dict]:
                     "assistant": rec_assistant,
                     "wfRunId": None,
                     "workflow": wdir.name,
-                    "status": "checkpointed",
+                    "status": ("waiting" if run_meta.get("status") == "waiting" else
+                               "interrupted" if rec_assistant in ("gemini", "codex") else "checkpointed"),
                     "interrupted": True,
-                    "session": None,
-                    "timestamp": None,
+                    "session": run_meta.get("session"),
+                    "timestamp": run_meta.get("startedAt"),
                     "scriptPath": sp,
                     "batonRunId": rdir.name,
                     "checkpoints": len(cks),
@@ -493,7 +513,7 @@ def find_interrupted_runs(cwd: str, assistant: str = "claude") -> list[dict]:
                     "journal": None,
                     "causes": [],
                     "resume": {
-                        "cdHint": f"cd {repo_hint}" if repo_hint else "",
+                        "cdHint": cd_hint,
                         "sameSession": None,
                         "newSession": new_call,
                     },
@@ -503,7 +523,7 @@ def find_interrupted_runs(cwd: str, assistant: str = "claude") -> list[dict]:
 
 def _doctor_agy(cwd: str, limit: int, as_json: bool) -> tuple[dict, int]:
     install = agy.check_agy_installation()
-    runs = agy.scan_agy_workflows(run_root(), limit=limit)
+    runs = agy.scan_agy_workflows(run_root(), limit=limit, cwd=cwd)
     git_info = inspect_git_worktrees(cwd, set())
     brief_path = brief.find_brief(cwd)
 
@@ -565,9 +585,44 @@ def _doctor_agy(cwd: str, limit: int, as_json: bool) -> tuple[dict, int]:
     return report, (0 if report["ok"] else 1)
 
 
+def _doctor_workbooks(cwd: str, limit: int, as_json: bool, assistant: str = "codex") -> tuple[dict, int]:
+    if assistant == "gemini":
+        install = gemini.check_installation()
+        runtime = gemini.runtime_report()
+    else:
+        install = codex_host.check_codex_installation(Path(brief.project_root(cwd)))
+        runtime = codex_host.runtime_report()
+    issues = list(install["errors"])
+    for action, missing in (("rules", not install["rules_installed"]),
+                            ("skill", not install["skill_installed"]),
+                            ("hooks", install["hooks_missing"])):
+        if missing:
+            fix = f"baton {action} --assistant gemini --write" if assistant == "gemini" else "baton codex-setup --project . --write"
+            issues.append(f"Missing {action}. Run {fix}")
+    if not runtime["cli"]:
+        issues.append(f"{assistant} CLI missing from PATH")
+    runs = find_interrupted_runs(cwd, assistant)[:limit]
+    report = dict(assistant=assistant, cwd=cwd, ok=not issues and not runs, installation=install,
+                  issues=issues, interrupted=runs, runtime=runtime)
+    if not as_json:
+        print(f"baton doctor ({assistant}) — {cwd}")
+        for issue in issues:
+            print(f"  {issue}")
+        for blocker in runtime["direct_blockers"]:
+            print(f"  Direct worker limitation: {blocker}")
+        print(f"  Suggested worker mode: {runtime['recommended_mode']}")
+        print(f"  {len(runs)} resumable workbook(s). Check hooks in {assistant}.")
+    return report, int(not report["ok"])
+
+
 def cmd_doctor(ns: argparse.Namespace) -> int:
     cwd = ns.cwd or os.getcwd()
     assistant = getattr(ns, "assistant", "claude") or "claude"
+    if assistant in ("codex", "gemini"):
+        rep, code = _doctor_workbooks(cwd, ns.limit, ns.json, assistant)
+        if ns.json:
+            print(json.dumps(rep, indent=2))
+        return code
     if assistant == "agy":
         rep, code = _doctor_agy(cwd, ns.limit, ns.json)
         if ns.json:
@@ -582,13 +637,15 @@ def cmd_doctor(ns: argparse.Namespace) -> int:
         with _cl.redirect_stdout(buf):
             rc_c = cmd_doctor(ns_claude)
         rep_c = json.loads(buf.getvalue())
+        rep_g, rc_g = _doctor_workbooks(cwd, ns.limit, ns.json, "gemini")
+        rep_x, rc_x = _doctor_workbooks(cwd, ns.limit, ns.json)
         rep_a, rc_a = _doctor_agy(cwd, ns.limit, as_json=ns.json)
         if ns.json:
-            print(json.dumps({"ok": rep_c["ok"] and rep_a["ok"], "claude": rep_c, "agy": rep_a}, indent=2))
+            print(json.dumps({"ok": rep_c["ok"] and rep_a["ok"] and rep_x["ok"] and rep_g["ok"], "gemini": rep_g, "codex": rep_x, "claude": rep_c, "agy": rep_a}, indent=2))
         else:
             print()
             cmd_doctor(argparse.Namespace(cwd=cwd, limit=ns.limit, json=False, assistant="claude"))
-        return 0 if (rc_c == 0 and rc_a == 0) else 1
+        return 0 if (rc_c == 0 and rc_a == 0 and rc_x == 0 and rc_g == 0) else 1
 
     install = check_installation()
     runs = scan_claude_workflows(limit=ns.limit)
@@ -704,14 +761,14 @@ def cmd_resume(ns: argparse.Namespace) -> int:
 
 def add_parsers(sub) -> None:
     d = sub.add_parser("doctor", help="diagnose baton setup, git worktree collisions, and failed workflow runs")
-    d.add_argument("--assistant", choices=["claude", "agy", "all"], default="claude", help="target assistant (default: claude)")
+    d.add_argument("--assistant", choices=["claude", "agy", "gemini", "codex", "all"], default="claude", help="target assistant (default: claude)")
     d.add_argument("--cwd", help="directory to check (defaults to current directory)")
     d.add_argument("--limit", type=int, default=15, help="max recent workflow runs to inspect")
     d.add_argument("--json", action="store_true", help="print full diagnostic report as JSON")
     d.set_defaults(fn=cmd_doctor)
 
     r = sub.add_parser("resume", help="list interrupted or checkpointed runs and print the exact call to resume each")
-    r.add_argument("--assistant", choices=["claude", "agy", "all"], default="claude", help="target assistant (default: claude)")
+    r.add_argument("--assistant", choices=["claude", "agy", "gemini", "codex", "all"], default="claude", help="target assistant (default: claude)")
     r.add_argument("--cwd", help="directory to check for git repo context")
     r.add_argument("--json", action="store_true", help="print interrupted runs as JSON")
     r.set_defaults(fn=cmd_resume)
