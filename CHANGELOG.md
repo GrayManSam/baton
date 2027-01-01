@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.9a (2027-01-01)
 
 - **Organization switches.** A new `UserPromptSubmit` hook (`baton brief hook prompt`, added by `baton hooks --write`) notices when an account switch moved a running session to another organization, where Claude cannot reuse earlier thinking and the prompt cache is cold. It tells the session once, with its size and the brief's age, to write a fresh brief and `/clear` rather than keep re-reading a long session. Each session's organizations are logged as 8-character labels in `<state>/orgs/`, never names or emails.
 - **Artifacts in briefs.** Snapshots record every artifact a session published or edited (`publish_version`, `publish_files`, `edit_version`) with the organization it was made under; the brief shows them in an `Artifacts` section, since an artifact can only be edited from its own organization.
