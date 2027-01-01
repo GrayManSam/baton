@@ -35,6 +35,8 @@
       "status": "pending"
     }
   ],
+  "artifacts": [],
+  "org": null,
   "context_tokens": 32000,
   "compactions": 1,
   "generated_at": "2026-01-01T12:00:00+00:00"

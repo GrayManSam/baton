@@ -21,10 +21,11 @@ def _entry(command: str, matcher: str | None = None) -> dict:
 
 
 def snippet() -> dict:
-    """Hook settings. UserPromptSubmit joins when `baton advise` exists (roadmap)."""
+    """Hook settings. UserPromptSubmit tells a session when its account moved to another organization."""
     return {
         "hooks": {
             "SessionStart": [_entry("baton brief hook session-start", "startup|clear")],
+            "UserPromptSubmit": [_entry("baton brief hook prompt")],
             "Stop": [_entry("baton brief hook stop")],
             "PreCompact": [_entry("baton brief hook pre-compact")],
             "PostCompact": [_entry("baton brief hook post-compact")],

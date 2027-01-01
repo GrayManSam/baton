@@ -139,7 +139,7 @@ baton rules --write        # adds a marked section to ~/.claude/CLAUDE.md
 
 # 3. Optional: handoff briefs for fresh sessions
 baton skill --write        # installs the /baton-handoff skill
-baton hooks --write        # merges SessionStart/Stop/PreCompact/PostCompact into ~/.claude/settings.json
+baton hooks --write        # merges SessionStart/UserPromptSubmit/Stop/PreCompact/PostCompact into ~/.claude/settings.json
 ```
 
 ### Antigravity CLI and Gemini CLI
@@ -387,6 +387,22 @@ a short brief that says where things stand.
    a different session, Claude Code adds it to the new session's context.
    It stays silent on `resume` and `compact`.
 
+**When the account moves to another organization.** An account switch (by
+cswap, say) can move a running session to an account in another
+organization. Claude Code then cannot reuse the session's earlier thinking,
+and the new account's prompt cache is cold, so every later turn re-reads the
+whole session at full price. The `UserPromptSubmit` hook notices the change
+and tells the session once, with the session's size and the brief's age: the
+cheap way on is a fresh brief and `/clear`, not another long turn. baton
+keeps a small log of the organizations each session ran under, as 8-character
+labels from the organization ID; never a name or an email.
+
+**Artifacts.** The snapshot lists every artifact the session published or
+edited, with the organization it was made under, and the brief carries them in
+an `Artifacts` section. An artifact can only be edited from an account in the
+organization that published it, so a session on another account knows to
+republish from files or switch back.
+
 ```sh
 baton skill --write              # install /baton-handoff
 baton brief snap --json          # see what the snapshot holds right now
@@ -417,11 +433,12 @@ baton hooks            # print the settings
 baton hooks --write    # merge them into ~/.claude/settings.json
 ```
 
-The settings register four hooks:
+The settings register five hooks:
 
 | Event | Command | What it does |
 |---|---|---|
 | `SessionStart` (startup, clear) | `baton brief hook session-start` | Adds the brief to a new session's context |
+| `UserPromptSubmit` | `baton brief hook prompt` | Tells the session once when its account moved to another organization |
 | `Stop` | `baton brief hook stop` | Refreshes the snapshot after each turn |
 | `PreCompact` | `baton brief hook pre-compact` | Snapshots before the transcript is compacted |
 | `PostCompact` | `baton brief hook post-compact` | Snapshots the compacted state |
@@ -514,6 +531,7 @@ A workflow can override the location per run with `args.runRoot` or
 | `<run root>/<workflow>/<runId>/_run.json` | When the run started, and a hash of its args |
 | `<state>/briefs/<project>/<session>.snap.json` | The newest snapshot of each session |
 | `<state>/briefs/<project>/latest.md` | The current brief; earlier ones are in `archive/` |
+| `<state>/orgs/<session>.json` | The organizations a session ran under (8-character labels) and when |
 | `~/.claude/CLAUDE.md` | The rules section, between `baton:rules` markers |
 | `~/.claude/skills/baton-handoff/SKILL.md` | The handoff skill, after `baton skill --write` |
 | `~/.claude/settings.json.baton-backup` | Your settings before the first `baton hooks --write` |

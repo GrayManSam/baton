@@ -29,7 +29,7 @@ class HooksTest(Base):
         code, out, _ = run_cli(["hooks"])
         self.assertEqual(code, 0)
         data = json.loads(out)
-        self.assertEqual(list(data["hooks"]), ["SessionStart", "Stop", "PreCompact", "PostCompact"])
+        self.assertEqual(list(data["hooks"]), ["SessionStart", "UserPromptSubmit", "Stop", "PreCompact", "PostCompact"])
         self.assertFalse(self.settings().exists(), "printing never writes")
 
     def test_write_into_missing_file(self):
@@ -45,7 +45,7 @@ class HooksTest(Base):
         self.assertEqual(run_cli(["hooks", "--write"])[0], 0)
         data = json.loads(self.settings().read_text())
         self.assertEqual(list(data), ["model", "hooks", "permissions", "zzz"])
-        self.assertEqual(list(data["hooks"]), ["Stop", "PreToolUse", "SessionStart", "PreCompact", "PostCompact"])
+        self.assertEqual(list(data["hooks"]), ["Stop", "PreToolUse", "SessionStart", "UserPromptSubmit", "PreCompact", "PostCompact"])
         self.assertEqual(data["hooks"]["Stop"][0], EXISTING["hooks"]["Stop"][0])
         self.assertEqual(data["hooks"]["Stop"][1]["hooks"][0]["command"], "baton brief hook stop")
         self.assertEqual(data["hooks"]["PreToolUse"], EXISTING["hooks"]["PreToolUse"])
