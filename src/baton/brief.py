@@ -19,18 +19,22 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import agy
+from . import agy, orgs
 
 SNAP_VERSION = 1
 DEFAULT_MAX_BYTES = 8192
 MAX_AGE_HOURS = 24
 MODEL_SECTIONS = ["Goal", "State", "Decisions", "Open tasks", "Don't redo"]
-SNAP_SECTIONS = ["Runs", "Files", "Repo"]
+SNAP_SECTIONS = ["Runs", "Artifacts", "Files", "Repo"]
 LAST_SECTIONS = ["Owner said"]
 MAX_DECISIONS = 10
 HEADER_RE = re.compile(r"^<!-- baton:brief v1 session=(\S*) written=(\S+) -->\n?")
 EDIT_TOOLS = {"Write": "file_path", "Edit": "file_path", "MultiEdit": "file_path", "NotebookEdit": "notebook_path"}
 TASK_TOOLS = ("TodoWrite", "TaskCreate", "TaskUpdate")
+# Artifact publishing tools (any MCP server name): the tool name ends with one of these.
+ARTIFACT_TOOLS = ("__publish_version", "__publish_files", "__edit_version")
+_SLUG = re.compile(r'"slug"\s*:\s*"([0-9a-fA-F-]{36})"')
+_TITLE = re.compile(r'"title"\s*:\s*"([^"]{1,200})"')
 # Only lines with a tool call, a wanted tool result or a compact boundary are decoded.
 # Everything else is skipped by substring, which keeps a Stop hook on a large transcript cheap.
 _RESULT_ID = re.compile(rb'"tool_use_id"\s*:\s*"([^"]+)"')
@@ -186,6 +190,7 @@ def parse_transcript(path: Path) -> dict:
     todo_list: list[dict] | None = None
     tasks: dict[str, dict] = {}
     pending_tasks: dict[str, str] = {}  # TaskCreate tool_use id -> subject
+    arts: dict[str, dict] = {}  # artifact tool_use id -> {slug, title, at}
     compactions = 0
     last_ctx: int | None = None
     session = cwd = None
@@ -203,7 +208,8 @@ def parse_transcript(path: Path) -> dict:
                     continue
                 # Results are large and many: decode only those we are waiting on.
                 ids = _RESULT_ID.findall(raw)
-                if not any(i.decode("ascii", "replace") in runs or i.decode("ascii", "replace") in pending_tasks for i in ids):
+                if not any(i.decode("ascii", "replace") in runs or i.decode("ascii", "replace") in pending_tasks
+                           or i.decode("ascii", "replace") in arts for i in ids):
                     continue
             try:
                 r = json.loads(raw.decode("utf-8", "replace"))
@@ -233,6 +239,10 @@ def parse_transcript(path: Path) -> dict:
                         continue
                     if name in EDIT_TOOLS:
                         touch(inp.get(EDIT_TOOLS[name]))
+                    elif isinstance(name, str) and name.endswith(ARTIFACT_TOOLS):
+                        arts[tid] = {"slug": inp.get("slug") if isinstance(inp.get("slug"), str) else None,
+                                     "title": inp.get("title") if isinstance(inp.get("title"), str) else None,
+                                     "at": r.get("timestamp") if isinstance(r.get("timestamp"), str) else None}
                     elif name == "Workflow":
                         run = {"workflow": None, "runId": _args_run_id(inp.get("args")),
                                "scriptPath": inp.get("scriptPath") if isinstance(inp.get("scriptPath"), str) else None,
@@ -269,6 +279,15 @@ def parse_transcript(path: Path) -> dict:
                             run["scriptPath"] = res["scriptPath"]
                         if isinstance(res.get("runId"), str):
                             run["wfRunId"] = res["runId"]
+                    elif tid in arts:
+                        text = b.get("content") if isinstance(b.get("content"), str) else json.dumps(b.get("content"))
+                        text = (json.dumps(res) if isinstance(res, (dict, list)) else "") + (text or "")
+                        m = _SLUG.search(text)
+                        if m and not arts[tid]["slug"]:
+                            arts[tid]["slug"] = m.group(1).lower()
+                        m = _TITLE.search(text)
+                        if m and not arts[tid]["title"]:
+                            arts[tid]["title"] = m.group(1)
                     elif tid in pending_tasks:
                         subject = pending_tasks.pop(tid)
                         k = None
@@ -294,8 +313,14 @@ def parse_transcript(path: Path) -> dict:
         out_runs.append(run)
     out_runs.reverse()
     todos = list(todo_list or []) + [v for v in tasks.values() if v["status"] != "deleted"]
+    artifacts: dict[str, dict] = {}  # slug -> newest publish; a later title replaces an earlier one
+    for a in arts.values():
+        if not a["slug"]:
+            continue
+        old = artifacts.get(a["slug"], {})
+        artifacts[a["slug"]] = {"slug": a["slug"], "title": a["title"] or old.get("title"), "at": a["at"] or old.get("at")}
     return {"session": session, "cwd": cwd, "files_edited": files, "runs": out_runs, "todos": todos,
-            "context_tokens": last_ctx, "compactions": compactions}
+            "artifacts": list(artifacts.values()), "context_tokens": last_ctx, "compactions": compactions}
 
 
 def _tail_context(path: Path) -> int | None:
@@ -349,6 +374,9 @@ def snapshot(transcript: Path, cwd: str | None = None, now: _dt.datetime | None 
         "files_edited": facts["files_edited"],
         "runs": facts["runs"],
         "todos": facts["todos"],
+        "artifacts": [dict(a, org=orgs.org_at(state_dir(), facts["session"] or transcript.stem, a.get("at")))
+                      for a in facts.get("artifacts") or []],
+        "org": orgs.current_org(),
         "context_tokens": facts["context_tokens"],
         "compactions": facts["compactions"],
         "generated_at": (now or now_utc()).isoformat(),
@@ -419,7 +447,21 @@ def snap_sections(snap: dict | None, brief_path_hint: str = "") -> dict[str, str
             f"{'unknown' if dirty is None else dirty} dirty file(s)",
             f"- context at snapshot: {snap.get('context_tokens') if snap.get('context_tokens') is not None else 'unknown'} tokens, "
             f"{snap.get('compactions', 0)} compaction(s)"]
-    return {"Runs": "\n".join(runs) or "- none", "Files": "\n".join(files) or "- none", "Repo": "\n".join(repo)}
+    arts = []
+    for a in snap.get("artifacts") or []:
+        line = f"- {a.get('title') or '(untitled)'} slug={a.get('slug')}"
+        line += f" org={a['org']}" if a.get("org") else " org=unknown"
+        arts.append(line)
+    if arts:
+        arts.append("- Artifacts belong to the organization that published them: edit one from an account in that "
+                    "organization, or republish it from files.")
+    if snap.get("org"):
+        repo.append(f"- organization at snapshot: {snap['org']}")
+    out = {"Runs": "\n".join(runs) or "- none"}
+    if arts:
+        out["Artifacts"] = "\n".join(arts)
+    out.update({"Files": "\n".join(files) or "- none", "Repo": "\n".join(repo)})
+    return out
 
 
 def compose(sections_md: str, snap: dict | None, session: str, project: str, now: _dt.datetime,
@@ -684,6 +726,10 @@ def _hook(event: str, data: dict, max_age_hours: float, assistant: str = "auto")
     if not isinstance(cwd, str):
         return None
     session = data.get("session_id") or ""
+    if event in ("session-start", "stop", "prompt"):
+        prev, changed = orgs.observe(state_dir(), session, orgs.current_org(), now_utc())
+        if event == "prompt":
+            return _prompt_notice(session, cwd, prev, changed)
     if event == "session-start":
         if data.get("source") not in ("startup", "clear"):
             return None
@@ -703,6 +749,19 @@ def _hook(event: str, data: dict, max_age_hours: float, assistant: str = "auto")
             write_snap(snapshot(t, cwd))
         return None
     return None
+
+
+def _prompt_notice(session: str, cwd: str, prev: str | None, changed: bool) -> str | None:
+    """UserPromptSubmit: tell the session once when its account moved to another organization."""
+    org = orgs.current_org()
+    if not (changed and prev and org and orgs.take_notice(state_dir(), session, org)):
+        return None
+    snap = latest_snap(briefs_dir() / project_key(cwd))
+    ctx = snap.get("context_tokens") if snap and snap.get("session") == session else None
+    p = find_brief(cwd)
+    age = (now_utc() - read_brief(p)["written"]).total_seconds() / 3600 if p else None
+    text = orgs.switch_notice(prev, org, ctx, age)
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}})
 
 
 def cmd_hook(ns) -> int:
@@ -751,7 +810,7 @@ def add_parser(sub) -> None:
     sh.add_argument("--format", choices=["md", "prompt", "json"], default="md")
     sh.set_defaults(fn=cmd_show)
     h = bs.add_parser("hook", help="Claude Code or Antigravity hook entry point; reads hook JSON on stdin")
-    h.add_argument("event", choices=["session-start", "stop", "pre-compact", "post-compact", "pre-invocation"])
+    h.add_argument("event", choices=["session-start", "stop", "prompt", "pre-compact", "post-compact", "pre-invocation"])
     h.add_argument("--assistant", choices=["auto", "claude", "agy"], default="auto", help="hook protocol (auto-detected from payload keys)")
     h.add_argument("--max-age-hours", type=float, default=MAX_AGE_HOURS)
     h.set_defaults(fn=cmd_hook)
