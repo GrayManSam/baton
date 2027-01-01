@@ -372,7 +372,15 @@ def cmd_lint(ns: argparse.Namespace) -> int:
             print(f"baton: {name}: {e}", file=sys.stderr)
             had_io_error = True
             continue
-        all_findings.extend(lint_source(src, str(p)))
+        if p.suffix == ".json":
+            from .swarm import load_workbook
+            try:
+                load_workbook(p)
+            except (OSError, ValueError) as exc:
+                all_findings.append(dict(file=name, line=getattr(exc, "lineno", 1),
+                                         rule="workbook", severity="error", message=str(exc)))
+        else:
+            all_findings.extend(lint_source(src, str(p)))
 
     if ns.json:
         print(json.dumps({"findings": all_findings, "errors": sum(1 for f in all_findings if f["severity"] == "error"),
@@ -394,8 +402,8 @@ def cmd_lint(ns: argparse.Namespace) -> int:
 
 
 def add_parser(sub) -> None:
-    p = sub.add_parser("lint", help="check Claude (.js) or Antigravity (.py) workflow scripts for durable-execution anti-patterns")
-    p.add_argument("files", nargs="+", help="workflow .js or .py files to inspect")
+    p = sub.add_parser("lint", help="check Codex (.json), Claude (.js) or Antigravity (.py) workflow scripts for durable-execution anti-patterns")
+    p.add_argument("files", nargs="+", help="workflow .json, .js or .py files to inspect")
     p.add_argument("--json", action="store_true", help="output findings as JSON")
     p.add_argument("--strict", action="store_true", help="exit 1 on warnings as well as errors")
     p.add_argument("--verbose", action="store_true", help="include informational notes (such as worktree/workspace reminders)")

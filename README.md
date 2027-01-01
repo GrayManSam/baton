@@ -4,7 +4,7 @@
 
 # baton
 
-**Keep Claude Code and Antigravity (`agy`) workflows running when your account changes or hits a quota limit mid-run.**
+**Keep Claude Code, Codex, Gemini CLI and Antigravity (`agy`) workflows running when your account changes or hits a quota limit mid-run.**
 
 Long multi-agent workflows in Claude Code and Antigravity (`agy`) can run for an hour or more. If
 your login changes partway through, or an account hits a usage/quota limit
@@ -34,8 +34,8 @@ baton makes those runs pick up where they stopped:
 It's one small Python CLI, with no dependencies and no service. It works
 with or without an account switcher.
 
-> Alpha software (`0.0.6a`). Commands and file formats can change before 1.0.
-> The [roadmap](ROADMAP.md) shows what's next, including Codex, Grok Build
+> Alpha software (`0.0.8a`). Commands and file formats can change before 1.0.
+> The [roadmap](ROADMAP.md) shows what's next, including Grok Build
 > and GitHub Copilot.
 
 ## Contents
@@ -75,6 +75,59 @@ baton runs on Linux and macOS.
 
 ## Quick start
 
+### OpenAI Codex (JSON workbooks)
+
+Use the Codex CLI with your existing login. In a trusted repository, run
+
+```sh
+codex login status
+baton workbooks
+baton workbooks agentic-systems-pass
+baton swarm @agentic-systems-pass --run-id review-01 --dry-run
+```
+
+Remove `--dry-run` to launch workers. Each step invokes
+[`codex exec`](https://developers.openai.com/codex/noninteractive/) with
+`--ephemeral --sandbox read-only`. The default width is two. Workers can
+consume quota. Check the configured MCP servers and hooks separately since
+the shell sandbox does not limit external services. Only run reviewed workbooks.
+See the [workbook catalog and authoring guide](examples/codex/README.md).
+
+When a native coordinator is available, add `--auto` to select relay mode
+if the CLI is missing, its home is read-only or the sandbox reports network
+access disabled. A waiting JSON response requires the coordinator to dispatch
+each pending prompt. Use [worker handoffs](examples/codex/README.md#native-codex-relay) to stage, review and accept answers by digest. The default direct mode
+reports known blockers before launching a new run. No mode copies credentials.
+
+View checkpoint counts and run state with `baton watch --assistant codex --once`.
+Add `--all` for completed runs or omit `--once` for live updates.
+The Codex view reads local metadata without querying Claude accounts.
+
+For handoffs, choose **one** installation scope. This example installs into
+the current repository. Omit `--project .` for user-wide configuration.
+Omit `--write` to preview target paths. Skip installation if this checkout already contains the files.
+
+```sh
+baton codex-setup --project . --write
+baton doctor --assistant codex --json
+```
+
+Baton updates [AGENTS.md](https://developers.openai.com/codex/guides/agents-md)
+(or an active override), [.agents/skills/baton-handoff](https://developers.openai.com/codex/skills/)
+and [.codex/hooks.json](https://developers.openai.com/codex/hooks/).
+User-wide rules and hooks follow `CODEX_HOME`, defaulting to `~/.codex`.
+The user skill lives in `~/.agents/skills`. Start a new trusted Codex session,
+review the four commands in `/hooks` and invoke `$baton-handoff` before a switch.
+Doctor checks files. It cannot confirm hook trust or connectivity.
+
+Use `baton resume --assistant codex` in the original working directory after
+an interruption. Rerun the printed command to reuse successful steps. A worker
+failure or 30-minute timeout stops the batch after its other workers finish.
+Baton does not automatically retry Codex requests. A workbook run and a
+`codex resume SESSION_ID` chat have separate identifiers. Rollout parsing is
+best effort. Snapshots include recognized patch events, linked workbook runs
+and git state. Record shell edits and outstanding tasks in the handoff.
+
 ### Claude Code (`.js` workflows)
 
 ```sh
@@ -89,19 +142,30 @@ baton skill --write        # installs the /baton-handoff skill
 baton hooks --write        # merges SessionStart/Stop/PreCompact/PostCompact into ~/.claude/settings.json
 ```
 
-### Antigravity (`agy` Python `run_workflow` scripts)
+### Antigravity CLI and Gemini CLI
+
+Both hosts can run the same eleven review workbooks. They use different
+configuration directories, event names and worker protocols. Install only
+the integrations you use. See [Google host setup and recovery](examples/google.md).
 
 ```sh
-# 1. Add the Python kit to your workflow scripts (supports single-turn and multi-turn agents)
-baton apply ~/.gemini/config/workflows/*.py
+baton rules --assistant agy --write
+baton skill --assistant agy --write
+baton hooks --assistant agy --write
+baton agy-workbooks --write
+baton doctor --assistant agy
 
-# 2. Add resume rules (<2 KB, enforces AGY's 24 KB GEMINI.md cap)
-baton rules --assistant agy --write        # updates ~/.gemini/config/GEMINI.md
-
-# 3. Install the /baton-handoff skill and strict protojson hooks
-baton skill --assistant agy --write        # writes ~/.gemini/config/skills/baton-handoff/SKILL.md
-baton hooks --assistant agy --write        # merges SessionStart & Stop into ~/.gemini/config/hooks.json
+baton rules --assistant gemini --write
+baton skill --assistant gemini --write
+baton hooks --assistant gemini --write
+baton doctor --assistant gemini
+baton swarm @agentic-systems-pass --assistant gemini --run-id review-01 --dry-run
 ```
+
+Use `baton apply FILE.py` on your own Antigravity Python workflows.
+The generated review scripts already include the kit.
+
+### Claude example
 
 From then on, start saved workflows with a run ID:
 
@@ -198,7 +262,7 @@ baton relay start --script ~/.claude/workflows/x.js --run-id 2026-12-13-x --args
 baton relay status
 ```
 
-The relay runs the workflow in a headless Claude Code session pinned to one account with `cswap run N --require-session`, so a global account switch never pauses it. Before the pinned account runs out (`--handoff`, default 90 % of the 5-hour window; `--weekly-max`, default 95 %), the relay stops that session and starts the same workflow with the same `runId` on the account with the most headroom; checkpoints make it a resume. Run it under `systemd-run --user` (or tmux) so it outlives your terminal. It needs cswap and the baton kit in the script.
+The relay runs the workflow in a headless Claude Code session pinned to one account with `cswap run N --require-session`, so a global account switch never pauses it. Before the pinned account runs out (`--handoff`, default 95 % of the 5-hour window; `--weekly-max`, default 98 %), the relay stops that session and starts the same workflow with the same `runId` on the account with the most headroom; checkpoints make it a resume. If no other account can take over, the session keeps going until 99 % instead of stopping, so the run never sits idle while its account still has room. A new session only starts on an account under `--start-below` (default 85 %). To keep an account free for your own chats, cap it in `~/.config/baton/relay.json`, for example `{"weeklyCaps": {"13": 50}}`: relays never start on it past 50 % of its weekly limit and leave it when it gets there. Relays reread the file at every check. Run it under `systemd-run --user` (or tmux) so it outlives your terminal. It needs cswap and the baton kit in the script.
 
 ```mermaid
 sequenceDiagram
@@ -207,7 +271,7 @@ sequenceDiagram
     participant B as Session on account 7
     R->>A: cswap run 3: run the workflow (runId X)
     A-->>R: steps finish, each saved as a checkpoint
-    Note over R,A: account 3 reaches 90 % of its 5-hour window
+    Note over R,A: account 3 reaches 95 % of its 5-hour window
     R->>A: stop
     R->>B: cswap run 7: same workflow, same runId X
     Note over B: saved results are already in the script, so finished steps return at once
@@ -217,6 +281,31 @@ sequenceDiagram
 - **No 10-minute cut-off.** A headless session ends its turn once the workflow starts, and Claude Code then stops background work after 10 minutes by default. Relay sessions run with `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0`, so long steps finish.
 - **Cheap hand-offs.** The relay embeds the run's saved results, compressed, in the copy of the script it launches, so finished steps come back without spending tokens.
 - **Only measurable accounts.** An account cswap cannot measure (an expired login, no usage reading) is never picked, and if `cswap list` fails for a moment a waiting relay tries again.
+
+## Run heavy commands elsewhere: `baton offload`
+
+Agents run builds, test suites and headless browsers wherever they are, and a laptop running several of them at once slows to a crawl. `baton offload` sends that work to a bigger machine you can reach over ssh.
+
+```sh
+baton offload run --back test-results -- npm test   # sync this folder, run there, copy test-results back
+baton offload check npx playwright test             # heavy: offloaded  (rule ...)
+baton offload install                               # add the PreToolUse hook to ~/.claude/settings.json
+baton offload log -n 50                             # what the hook routed, and why
+```
+
+Configure the machine in `~/.config/baton/offload.json`, and override it per repository with a `.baton-offload.json` at the repo root (lists add up; `host` and `enabled` replace):
+
+```json
+{"host": "buildbox", "remoteDir": "baton-offload", "enabled": true,
+ "heavy": ["\\bmy-sim\\b"], "light": ["\\bwest build\\b"]}
+```
+
+- **What counts as heavy** (built in): JS/TS installs, builds, type-checks and test runners (npm/pnpm/yarn install|ci|build|test, vite, astro, next, storybook, tsc -b/--noEmit, vitest, jest, Playwright, Lighthouse); Python suites and installs (pytest, uv sync, pip install -r, executed notebooks); Rust, Go and C builds (cargo, go ./..., cmake --build, make -j, ninja); firmware and electronics (west build/twister, idf.py, kicad-cli ERC/DRC/exports, ngspice -b, Qucs-S); CAD and 3D (blender -b, openscad -o, build123d scripts under `cad/`, FreeCAD headless, usdrecord, ffmpeg, montage); simulation and GIS (OpenFOAM, CalculiX, gmsh, GDAL/ogr2ogr, tippecanoe); container builds and compose stacks.
+- **Always local:** git, ls, cat, grep, rg, editors, `baton` and `cswap`, `--version`/`--help`, one pytest test (`file::test`), one vitest/jest file, commands that talk to `localhost`, and any command containing `BATON_OFFLOAD=0`. Each part of a chained or multi-line command is checked separately, and heredoc bodies (scripts and files fed to another program) are ignored.
+- **Never wrapped twice:** commands that already use `ssh`, `remote-run`, `cad-remote` or `baton offload` are left alone.
+- `run` copies the folder with rsync (skipping `node_modules`, `.venv` and build output), reinstalls Node or uv dependencies on the far side only when the lockfile changed, streams the output, returns the command's own exit code, and copies `--back` folders home even when the command failed. If the host is unreachable or the copy fails, the command runs locally.
+- The hook never rewrites or approves a command: it declines that one call and tells the agent the exact `baton offload run -- ...` line to use. With no host, offload disabled, or the host down, it lets everything through.
+- Every decision on a heavy command is logged as JSON lines to `~/.local/state/baton/offload.log`.
 
 ## Watch every run: `baton watch`
 
@@ -383,20 +472,23 @@ baton depends on neither, and works alongside both.
 |---|---|
 | `baton apply FILE.js\|FILE.py...` | Add or refresh the JS kit (`.js`) or Python kit (`.py`), routing `agent(`, `parallel(` and `pipeline(` through `step(`, `stepParallel`/`step_parallel` and `stepPipeline`/`step_pipeline`. Keeps the first original under `~/.claude/baton/backups/` or `~/.gemini/baton/backups/`. |
 | `baton lint FILE.js\|FILE.py... [--json] [--strict]` | Check Claude (`.js`) or Antigravity (`.py`) workflow scripts for raw `agent`/`parallel`/`pipeline` calls, `JSON.stringify`/`json.dumps` prompt payloads, missing labels/roles/schemas, wide fan-outs and ephemeral scratch paths. |
-| `baton doctor [--assistant claude\|agy\|all] [--cwd DIR] [--json]` | Diagnose missing hooks/rules/skills, rule file size limits, non-git `cwd`, leftover `.claude/worktrees/wf_*` copies, and root causes in recent Claude or Antigravity workflow runs. |
-| `baton resume [--assistant claude\|agy\|all] [--cwd DIR] [--json]` | Find interrupted or checkpointed runs across sessions and print the exact `Workflow(...)` or `run_workflow(...)` call to resume each one. |
-| `baton ready [--assistant claude\|agy\|all] [--json]` | Exit 0 when now is a cheap moment to switch accounts (idle, cold/small context or just compacted), 2 when busy or cache-warm. |
+| `baton agy-workbooks [NAME] [--write]` | Preview or install Antigravity Python review workflows. |
+| `baton workbooks [NAME]` | List bundled reviews or print a workbook. |
+| `baton swarm FILE.json --run-id ID [--assistant codex\|gemini] [--width N] [--dry-run]` | Run a file or use `@NAME` for a bundled workbook. |
+| `baton doctor [--assistant claude\|agy\|gemini\|codex\|all] [--cwd DIR] [--json]` | Diagnose missing hooks/rules/skills, rule file size limits, non-git `cwd`, leftover `.claude/worktrees/wf_*` copies, and root causes in recent Claude or Antigravity workflow runs. |
+| `baton resume [--assistant claude\|agy\|gemini\|codex\|all] [--cwd DIR] [--json]` | Find interrupted or checkpointed runs across sessions and print the corresponding workflow or swarm command to resume each one. |
+| `baton ready [--assistant claude\|agy\|gemini\|codex\|all] [--json]` | Exit 0 when now is a cheap moment to switch accounts (idle, cold/small context or just compacted), 2 when busy or cache-warm. |
 | `baton runs` | List runs, newest first. |
 | `baton runs NAME` | List one workflow's runs. |
 | `baton runs NAME ID` | List one run's checkpoints. |
-| `baton runs NAME ID --resume-hint` | Print the exact `Workflow(...)` or `run_workflow(...)` call that resumes the run, and the brief's path. |
-| `baton brief snap [--assistant auto\|claude\|agy] [--transcript PATH \| --session ID] [--cwd DIR] [--json]` | Snapshot the session's files, runs, tasks and git state from Claude Code or Antigravity transcripts. |
+| `baton runs NAME ID --resume-hint` | Print the corresponding workflow or swarm command that resumes the run, and the brief's path. |
+| `baton brief snap [--assistant auto\|claude\|agy\|gemini\|codex] [--transcript PATH \| --session ID] [--cwd DIR] [--json]` | Snapshot the session's files, runs, tasks and git state from Claude Code, Codex, Gemini CLI or Antigravity transcripts. |
 | `baton brief write [--cwd DIR] [--max-bytes 8192]` | Read sections on stdin, add the snapshot sections, and save the brief. |
 | `baton brief show [--cwd DIR] [--format md\|prompt\|json]` | Print the brief for this folder or the nearest parent that has one. |
-| `baton brief hook EVENT [--assistant auto\|claude\|agy]` | Hook entry point (`session-start`, `stop`, `pre-compact`, `post-compact`, `pre-invocation`). Auto-detects Claude JSON vs Antigravity camelCase protojson. |
-| `baton skill [--assistant claude\|agy\|all] [--write]` | Print the `/baton-handoff` skill, or install it to `~/.claude/skills/` and/or `~/.gemini/config/skills/`. |
-| `baton hooks [--assistant claude\|agy\|all] [--write]` | Print the hook settings, or merge them into `~/.claude/settings.json` and/or `~/.gemini/config/hooks.json`. |
-| `baton rules [--assistant claude\|agy\|all] [--write]` | Print the resume rules, or add/refresh them in `CLAUDE.md` and/or `GEMINI.md` between `baton:rules` markers. |
+| `baton brief hook EVENT [--assistant auto\|claude\|agy\|gemini\|codex]` | Hook entry point (`session-start`, `stop`, `pre-compact`, `post-compact`, `pre-invocation`). Auto-detects Claude JSON vs Antigravity camelCase protojson. |
+| `baton skill [--assistant claude\|agy\|gemini\|codex\|all] [--write]` | Print the `/baton-handoff` skill, or install it to the selected assistant’s skills directory. |
+| `baton hooks [--assistant claude\|agy\|gemini\|codex\|all] [--write]` | Print the hook settings, or merge them into the selected assistant’s settings or hooks file. |
+| `baton rules [--assistant claude\|agy\|gemini\|codex\|all] [--write]` | Print the resume rules, or add/refresh them in `CLAUDE.md`, `AGENTS.md` or `GEMINI.md` between `baton:rules` markers. |
 | `baton kit [--assistant claude\|agy]` | Print the JavaScript (`claude`) or Python (`agy`) workflow kit. |
 
 Settings, all optional:
@@ -433,7 +525,7 @@ Claude Code uses for its `projects` folder.
 
 ## Limits
 
-- Checkpoints are written by the agents themselves. An agent that skips the
+- The Codex coordinator writes checkpoints. In Claude workflows the agents write checkpoints themselves. An agent that skips the
   instruction just leaves no checkpoint, and that step runs again next time.
 - A step that was halfway through its work when the session stopped starts
   over, and anything it had changed on disk is still there. Write steps so
@@ -445,7 +537,7 @@ Claude Code uses for its `projects` folder.
   costs more. baton keeps reruns small, but it can't move a cache between
   accounts. Handoff briefs make a fresh start cheap instead; the
   [roadmap](ROADMAP.md) covers switch timing.
-- The snapshot reads Claude Code's transcript format, which is not a public
+- The snapshot reads each assistant's transcript format, which is not a public
   interface and can change. Records it doesn't recognise are skipped.
 
 ## Safety and privacy

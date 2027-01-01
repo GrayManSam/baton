@@ -1,0 +1,32 @@
+{
+  "workflow": "codex-software-factory-pass",
+  "steps": [
+    {
+      "label": "intake",
+      "prompt": "Scope a read-only review of the software feature in this checkout. Prefer BATON_TASK.md for the target, constraints and acceptance criteria. Otherwise use the current diff and project documentation. If the target is ambiguous, report the missing information. Do not execute project code. Cite repository paths and line numbers where available. Report unknowns explicitly."
+    },
+    {
+      "label": "contracts",
+      "prompt": "Trace affected interfaces and consumers. Compare two compatible migration paths, including rollback cost. Follow the intake scope. If blocked, explain why. Use static review only. Cite repository paths and line numbers where available. Report unknowns explicitly.",
+      "needs": [
+        "intake"
+      ]
+    },
+    {
+      "label": "tests",
+      "prompt": "Map existing tests to acceptance criteria. Propose the smallest regression test for each uncovered behavior. Follow the intake scope. If blocked, explain why. Use static review only. Cite repository paths and line numbers where available. Report unknowns explicitly.",
+      "needs": [
+        "intake"
+      ]
+    },
+    {
+      "label": "verdict",
+      "prompt": "Reconcile the two reviews against the intake criteria. Verify disputed findings against source files without executing code. Give each criterion a pass, fail or unverified verdict with evidence. Rank the next actions and state what would close each gap. Never approve a blocked or unverified review.",
+      "needs": [
+        "intake",
+        "contracts",
+        "tests"
+      ]
+    }
+  ]
+}
